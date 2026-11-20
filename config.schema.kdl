@@ -118,6 +118,7 @@ document {
                     node full-page-right ref=#"[id="binding-update"]"#
                     node full-page-down ref=#"[id="binding-update"]"#
                     node toggle-preview ref=#"[id="binding-update"]"#
+                    node toggle-row-preview ref=#"[id="binding-update"]"#
                     node focus-next ref=#"[id="binding-update"]"#
                     node edit-cell ref=#"[id="binding-update"]"#
                     node stage-change ref=#"[id="binding-update"]"#

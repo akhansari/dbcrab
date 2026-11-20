@@ -233,11 +233,12 @@ mode. Commands are always considered complete; they do not wait for semicolons.
 | `full-page-up` | `ctrl-k`, `pageup` | Move up one visible page, or preview up one page. |
 | `full-page-right` | `ctrl-l` | Move right one visible page, or preview down one page. |
 | `full-page-down` | `ctrl-j`, `pagedown` | Move down one visible page, or preview down one page. |
-| `toggle-preview` | `enter` | Open or close selected-cell preview. |
+| `toggle-preview` | `enter` | Open or close Value Preview for the selected cell; switch from Row Preview. |
+| `toggle-row-preview` | `e` | Open or close Row Preview for the selected row in the shared preview pane. |
 | `focus-next` | `tab` | Switch table/preview focus while preview is open. |
 | `edit-cell` | `c` | Edit an eligible selected cell in the preview pane. |
 | `stage-change` | `ctrl-s` | Stage the edit buffer. Active only while editing. |
-| `stage-null` | `ctrl-x` | Stage SQL null for an eligible nullable cell while editing or with preview focused. |
+| `stage-null` | `ctrl-x` | Stage SQL null for an eligible nullable cell while editing or with Value Preview focused. |
 | `update-row` | `ctrl-u` | Write the selected row's staged changes. |
 | `yank-cell` | `y` | Copy the selected displayed value to the terminal clipboard. |
 | `quit` | `q`, `esc`, `ctrl-c` | Close the TUI. At least one quit key is required. |
@@ -280,7 +281,7 @@ Additional group-specific names are:
 | --- | --- |
 | `prompt` | `complete`, `cycle-display`, `command-mode` |
 | `command` | `complete`, `cancel`, plus every line-editor action above |
-| `tui` | `left`, `up`, `right`, `down`, `half-page-left`, `half-page-up`, `half-page-right`, `half-page-down`, `full-page-left`, `full-page-up`, `full-page-right`, `full-page-down`, `toggle-preview`, `focus-next`, `edit-cell`, `stage-change`, `stage-null`, `update-row`, `yank-cell`, `quit` |
+| `tui` | `left`, `up`, `right`, `down`, `half-page-left`, `half-page-up`, `half-page-right`, `half-page-down`, `full-page-left`, `full-page-up`, `full-page-right`, `full-page-down`, `toggle-preview`, `toggle-row-preview`, `focus-next`, `edit-cell`, `stage-change`, `stage-null`, `update-row`, `yank-cell`, `quit` |
 
 ## Updating and remapping
 

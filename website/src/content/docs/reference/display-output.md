@@ -88,7 +88,8 @@ Default controls are:
 | Move one cell | Arrow keys or `h`, `j`, `k`, `l` |
 | Move half a visible page | `Shift-H`, `Shift-J`, `Shift-K`, `Shift-L`; `Ctrl-D` also moves half-page down |
 | Move one visible page | `Ctrl-H`, `Ctrl-J`, `Ctrl-K`, `Ctrl-L`; `PageUp`/`PageDown` also move vertically |
-| Toggle selected-cell preview | `Enter` |
+| Toggle Value Preview | `Enter` |
+| Toggle Row Preview | `e` |
 | Switch table/preview focus | `Tab` |
 | Yank selected displayed value to clipboard | `y` |
 | Edit an eligible cell | `c` |
@@ -101,6 +102,14 @@ Default controls are:
 When preview has focus, movement actions scroll it: left/up scroll toward the
 start and right/down toward the end; half/full page actions use preview height.
 The preview pane expands when focused. JSON/JSONB preview is pretty-printed.
+
+Row Preview reuses the preview pane and lists every column and value of
+the selected row, including columns outside the visible table window. Long
+values wrap, JSON/JSONB keeps its preview formatting, and `*` marks staged
+changes. Press `Enter` to switch to Value Preview for the selected cell, or `e`
+to switch to Row Preview. Repeating the active view's key closes
+the pane. Pressing `c` always opens the selected cell's editor; `Ctrl-X` is only
+active while editing or with Value Preview focused.
 
 After the TUI closes, DBCrab prints the result row count in the normal terminal.
 Yank uses the terminal clipboard operation and reports success or failure in a

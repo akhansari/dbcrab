@@ -13,7 +13,10 @@ use crate::{
 
 use super::{
     edit::PreviewEdit,
-    preview::{PreviewCache, PreviewContent, preview_content_for_value, preview_plain_text},
+    preview::{
+        PreviewCache, PreviewContent, PreviewMode, RowPreviewField, preview_content_for_row,
+        preview_content_for_value, preview_plain_text,
+    },
 };
 
 const TARGET_COLUMN_WIDTH: u16 = 24;
@@ -28,6 +31,7 @@ pub(super) struct GridViewState {
     pub(super) visible_preview_rows: usize,
     pub(super) preview_scroll: usize,
     pub(super) preview_open: bool,
+    pub(super) preview_mode: PreviewMode,
     pub(super) focus: Focus,
     pub(super) preview_cache: Option<PreviewCache>,
     pub(super) staged: HashMap<(usize, usize), CellValue>,
@@ -87,11 +91,20 @@ impl GridViewState {
 
         match action {
             TuiAction::Quit => return TuiRequest::Quit,
-            TuiAction::TogglePreview => self.toggle_preview(),
+            TuiAction::TogglePreview => self.toggle_preview(PreviewMode::Cell),
+            TuiAction::ToggleRowPreview => {
+                if grid.row_count() > 0 && grid.column_count() > 0 {
+                    self.toggle_preview(PreviewMode::Row);
+                }
+            }
             TuiAction::FocusNext => self.focus_next(),
             TuiAction::EditCell => self.start_edit(grid),
             TuiAction::StageChange => {}
-            TuiAction::StageNull if self.focus == Focus::Preview => self.stage_null(grid),
+            TuiAction::StageNull
+                if self.focus == Focus::Preview && self.preview_mode == PreviewMode::Cell =>
+            {
+                self.stage_null(grid);
+            }
             TuiAction::StageNull => {}
             TuiAction::UpdateRow => return TuiRequest::UpdateSelectedRow,
             TuiAction::YankCell => return self.yank_selected_cell(grid),
@@ -108,20 +121,42 @@ impl GridViewState {
             && cache.column == self.selected_col
             && cache.width == width
             && cache.editing == self.is_editing()
+            && cache.mode == self.preview_mode
         {
             return cache.content.clone();
         }
 
-        let value = self
-            .display_cell_text(grid, self.selected_row, self.selected_col)
-            .unwrap_or("");
-        let type_name = grid.column_type(self.selected_col).unwrap_or_default();
-        let content = preview_content_for_value(value, type_name, width);
+        let content = match self.preview_mode {
+            PreviewMode::Cell => {
+                let value = self
+                    .display_cell_text(grid, self.selected_row, self.selected_col)
+                    .unwrap_or("");
+                let type_name = grid.column_type(self.selected_col).unwrap_or_default();
+                preview_content_for_value(value, type_name, width)
+            }
+            PreviewMode::Row => {
+                let state = &*self;
+                let fields =
+                    grid.columns()
+                        .iter()
+                        .enumerate()
+                        .map(|(column, name)| RowPreviewField {
+                            name,
+                            value: state
+                                .display_cell_text(grid, state.selected_row, column)
+                                .unwrap_or(""),
+                            type_name: grid.column_type(column).unwrap_or_default(),
+                            dirty: state.staged.contains_key(&(state.selected_row, column)),
+                        });
+                preview_content_for_row(fields, width)
+            }
+        };
         self.preview_cache = Some(PreviewCache {
             row: self.selected_row,
             column: self.selected_col,
             width,
             editing: self.is_editing(),
+            mode: self.preview_mode,
             content: content.clone(),
         });
 
@@ -207,6 +242,7 @@ impl GridViewState {
         }
 
         self.preview_open = true;
+        self.preview_mode = PreviewMode::Cell;
         self.focus = Focus::Preview;
         let type_name = grid.column_type(self.selected_col).unwrap_or_default();
         let value = self
@@ -405,6 +441,7 @@ impl GridViewState {
             TuiAction::FullPageRight => self.move_right_by(self.visible_cols, grid.column_count()),
             TuiAction::FullPageDown => self.move_down_by(self.visible_rows, grid.row_count()),
             TuiAction::TogglePreview
+            | TuiAction::ToggleRowPreview
             | TuiAction::FocusNext
             | TuiAction::EditCell
             | TuiAction::StageChange
@@ -414,7 +451,9 @@ impl GridViewState {
             | TuiAction::Quit => {}
         }
 
-        if previous_cell != (self.selected_row, self.selected_col) {
+        if previous_cell.0 != self.selected_row
+            || (self.preview_mode == PreviewMode::Cell && previous_cell.1 != self.selected_col)
+        {
             self.preview_scroll = 0;
         }
     }
@@ -438,16 +477,19 @@ impl GridViewState {
             TuiAction::StageNull => {}
             TuiAction::StageChange | TuiAction::UpdateRow | TuiAction::YankCell => {}
             TuiAction::TogglePreview
+            | TuiAction::ToggleRowPreview
             | TuiAction::FocusNext
             | TuiAction::EditCell
             | TuiAction::Quit => {}
         }
     }
 
-    fn toggle_preview(&mut self) {
-        self.preview_open = !self.preview_open;
+    fn toggle_preview(&mut self, mode: PreviewMode) {
+        self.preview_open = !self.preview_open || self.preview_mode != mode;
+        self.preview_mode = mode;
         self.focus = Focus::Table;
         self.preview_scroll = 0;
+        self.invalidate_preview();
     }
 
     fn focus_next(&mut self) {

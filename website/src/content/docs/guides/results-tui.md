@@ -63,12 +63,15 @@ Use the status line at the bottom to see the selected row, column, visible colum
 | Move one cell | Arrow keys or `h`, `j`, `k`, `l` |
 | Move half a page | `H`, `J`, `K`, `L`; **Ctrl-D** also moves down |
 | Move a full page | **Ctrl-H**, **Ctrl-J**, **Ctrl-K**, **Ctrl-L**, **PageUp**, **PageDown** |
-| Open or close cell preview | **Enter** |
+| Open or close Value Preview | **Enter** |
+| Open or close Row Preview | `e` |
 | Switch table/preview focus | **Tab** |
 | Yank the selected cell | `y` |
 | Close the viewer | `q`, **Esc**, or **Ctrl-C** |
 
 With preview focus, navigation keys scroll the preview instead of moving the selected table cell. Yanking uses the terminal clipboard protocol and copies the displayed value, including a staged value.
+
+Press `e` to open Row Preview and show every column of the selected row vertically in the existing preview pane. Long values wrap, JSON keeps its preview formatting, and staged changes are marked with `*`. Row Preview follows the table selection. Press **Enter** to switch to Value Preview for the selected cell, or `e` again to close the pane. **Tab** and scrolling work the same in both views. Pressing `c` switches to the selected cell's editor; **Ctrl-X** is available in Value Preview or while editing, not in Row Preview.
 
 After the viewer closes, DBCrab prints the result row count and returns to the prompt.
 

@@ -1,9 +1,10 @@
 use super::{
     edit::PreviewEdit,
-    preview::preview_text,
+    preview::{PreviewMode, preview_text},
     render::{
         pane_border_style, preview_content_area, preview_open_table_percentage,
-        preview_scrollbar_area, preview_scrollbar_state, status_line, toast_area,
+        preview_scrollbar_area, preview_scrollbar_state, render_result_grid, status_line,
+        toast_area,
     },
     state::{Focus, GridViewState, TuiRequest, ViewMode, visible_column_count},
     update::build_update_statement,
@@ -14,6 +15,8 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
+    Terminal,
+    backend::TestBackend,
     layout::Rect,
     style::{Color, Modifier},
     text::Text,
@@ -117,7 +120,7 @@ fn status_line_hides_inactive_preview_switch_control() {
     // Then
     assert_eq!(
         status,
-        "row 1/2, column 1/3 | visible columns 1-3 | <enter> preview | <y> yank"
+        "row 1/2, column 1/3 | visible columns 1-3 | <enter> Value Preview | <e> Row Preview | <y> yank"
     );
 }
 
@@ -134,7 +137,7 @@ fn status_line_shows_preview_switch_control_when_preview_is_open() {
     // Then
     assert_eq!(
         status,
-        "row 1/2, column 1/3 | visible columns 1-3 | <enter> preview | <y> yank | <tab> switch pane"
+        "row 1/2, column 1/3 | visible columns 1-3 | <enter> Value Preview | <e> Row Preview | <y> yank | <tab> switch pane"
     );
 }
 
@@ -153,7 +156,7 @@ fn status_line_shows_update_control_for_dirty_row() {
     // Then
     assert_eq!(
         status,
-        "row 1/2, column 1/3 | visible columns 1-3 | <enter> preview | <y> yank | <ctrl-u> update row"
+        "row 1/2, column 1/3 | visible columns 1-3 | <enter> Value Preview | <e> Row Preview | <y> yank | <ctrl-u> update row"
     );
 }
 
@@ -172,7 +175,7 @@ fn status_line_shows_null_control_for_nullable_preview_cell() {
     // Then
     assert_eq!(
         status,
-        "row 1/1, column 2/2 | visible columns 1-2 | <enter> preview | <y> yank | <c> edit | <ctrl-x> NULL | <tab> switch pane"
+        "row 1/1, column 2/2 | visible columns 1-2 | <enter> Value Preview | <e> Row Preview | <y> yank | <c> edit | <ctrl-x> NULL | <tab> switch pane"
     );
 }
 
@@ -190,7 +193,7 @@ fn status_line_hides_null_control_from_table_focus() {
     // Then
     assert_eq!(
         status,
-        "row 1/1, column 2/2 | visible columns 1-2 | <enter> preview | <y> yank | <c> edit | <tab> switch pane"
+        "row 1/1, column 2/2 | visible columns 1-2 | <enter> Value Preview | <e> Row Preview | <y> yank | <c> edit | <tab> switch pane"
     );
 }
 
@@ -225,7 +228,7 @@ fn status_line_omits_toast_message() {
     // Then
     assert_eq!(
         status,
-        "row 1/2, column 1/3 | visible columns 1-3 | <enter> preview | <y> yank"
+        "row 1/2, column 1/3 | visible columns 1-3 | <enter> Value Preview | <e> Row Preview | <y> yank"
     );
 }
 
@@ -481,6 +484,270 @@ fn enter_toggles_preview_without_moving_focus_from_table() {
     assert_eq!(request, TuiRequest::Continue);
     assert!(state.preview_open);
     assert_eq!(state.focus, Focus::Table);
+}
+
+#[test]
+fn e_opens_expanded_row_without_moving_table_selection() {
+    // Given
+    let grid = test_grid(3, 2);
+    let mut state = GridViewState {
+        selected_row: 1,
+        selected_col: 2,
+        ..GridViewState::new()
+    };
+
+    // When
+    let request = state.handle_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+
+    // Then
+    assert_eq!(request, TuiRequest::Continue);
+    assert!(state.preview_open);
+    assert_eq!(state.preview_mode, PreviewMode::Row);
+    assert_eq!(state.focus, Focus::Table);
+    assert_eq!((state.selected_row, state.selected_col), (1, 2));
+}
+
+#[test]
+fn e_closes_expanded_row_and_returns_focus_to_table() {
+    // Given
+    let grid = test_grid(3, 2);
+    let mut state = GridViewState {
+        preview_open: true,
+        preview_mode: PreviewMode::Row,
+        focus: Focus::Preview,
+        preview_scroll: 4,
+        ..GridViewState::new()
+    };
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+
+    // Then
+    assert!(!state.preview_open);
+    assert_eq!(state.focus, Focus::Table);
+    assert_eq!(state.preview_scroll, 0);
+}
+
+#[test]
+fn e_switches_cell_preview_to_expanded_row() {
+    // Given
+    let grid = editable_grid();
+    let mut state = GridViewState {
+        preview_open: true,
+        selected_col: 1,
+        ..GridViewState::new()
+    };
+    state.preview_content(&grid, 40);
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+    let preview = state.preview_content(&grid, 40);
+
+    // Then
+    assert!(state.preview_open);
+    assert_eq!(plain_text(&preview.text), "id   │ 1\nname │ Alice");
+}
+
+#[test]
+fn enter_switches_expanded_row_to_cell_preview() {
+    // Given
+    let grid = editable_grid();
+    let mut state = expanded_row_state();
+    state.selected_col = 1;
+    state.preview_content(&grid, 40);
+    state.preview_scroll = 3;
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+    let preview = state.preview_content(&grid, 40);
+
+    // Then
+    assert!(state.preview_open);
+    assert_eq!(state.preview_mode, PreviewMode::Cell);
+    assert_eq!(state.preview_scroll, 0);
+    assert_eq!(plain_text(&preview.text), "Alice");
+}
+
+#[test]
+fn e_does_not_open_expanded_row_for_empty_results() {
+    // Given
+    let grid = test_grid(3, 0);
+    let mut state = GridViewState::new();
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+
+    // Then
+    assert!(!state.preview_open);
+    assert!(!status_line_with_default(&grid, &state, 0..3).contains("Row Preview"));
+}
+
+#[test]
+fn expanded_row_follows_selected_row_and_resets_scroll() {
+    // Given
+    let grid = test_grid(2, 2);
+    let mut state = expanded_row_state();
+    state.preview_content(&grid, 40);
+    state.preview_scroll = 3;
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+    let preview = state.preview_content(&grid, 40);
+
+    // Then
+    assert_eq!(state.selected_row, 1);
+    assert_eq!(state.preview_scroll, 0);
+    assert_eq!(plain_text(&preview.text), "column1 │ r2c1\ncolumn2 │ r2c2");
+}
+
+#[test]
+fn moving_columns_keeps_expanded_row_scroll_position() {
+    // Given
+    let grid = test_grid(2, 2);
+    let mut state = expanded_row_state();
+    state.preview_scroll = 3;
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+
+    // Then
+    assert_eq!(state.selected_col, 1);
+    assert_eq!(state.preview_scroll, 3);
+}
+
+#[test]
+fn tab_focuses_expanded_row() {
+    // Given
+    let grid = test_grid(2, 2);
+    let mut state = expanded_row_state();
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+
+    // Then
+    assert_eq!(state.focus, Focus::Preview);
+    assert_eq!(state.preview_mode, PreviewMode::Row);
+}
+
+#[test]
+fn focused_expanded_row_uses_page_navigation_to_scroll() {
+    // Given
+    let grid = test_grid(2, 2);
+    let mut state = expanded_row_state();
+    state.focus = Focus::Preview;
+    state.visible_preview_rows = 5;
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+
+    // Then
+    assert_eq!(state.preview_scroll, 5);
+    assert_eq!(state.selected_row, 0);
+}
+
+#[test]
+fn c_switches_expanded_row_to_cell_editor() {
+    // Given
+    let grid = editable_grid();
+    let mut state = expanded_row_state();
+    state.selected_col = 1;
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+    let preview = state.preview_content(&grid, 40);
+
+    // Then
+    assert!(state.is_editing());
+    assert_eq!(state.preview_mode, PreviewMode::Cell);
+    assert_eq!(state.focus, Focus::Preview);
+    assert_eq!(plain_text(&preview.text), "Alice");
+}
+
+#[test]
+fn e_in_cell_editor_inserts_text_instead_of_expanding_row() {
+    // Given
+    let grid = editable_grid();
+    let mut state = GridViewState {
+        preview_open: true,
+        focus: Focus::Preview,
+        selected_col: 1,
+        mode: ViewMode::Edit(Box::new(PreviewEdit::new(0, 1, "Alice".to_owned()))),
+        ..GridViewState::new()
+    };
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+
+    // Then
+    assert_eq!(state.preview_mode, PreviewMode::Cell);
+    assert_eq!(
+        state.active_edit().map(|edit| edit.text.as_str()),
+        Some("eAlice")
+    );
+}
+
+#[test]
+fn ctrl_x_does_not_stage_null_from_expanded_row() {
+    // Given
+    let grid = editable_grid();
+    let mut state = expanded_row_state();
+    state.focus = Focus::Preview;
+    state.selected_col = 1;
+
+    // When
+    state.handle_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        &grid,
+        &TuiKeybindings::default(),
+    );
+
+    // Then
+    assert!(state.staged.is_empty());
+    assert!(!status_line_with_default(&grid, &state, 0..2).contains("<ctrl-x>"));
 }
 
 #[test]
@@ -871,6 +1138,267 @@ fn non_text_preview_displays_value() {
 
     // Then
     assert_eq!(plain_text(&text), "42");
+}
+
+#[test]
+fn expanded_row_shows_null_and_marks_staged_values() {
+    // Given
+    let grid = null_editable_grid();
+    let mut state = expanded_row_state();
+    state.staged.insert((0, 0), CellValue::Text("2".to_owned()));
+
+    // When
+    let preview = state.preview_content(&grid, 40);
+
+    // Then
+    assert_eq!(plain_text(&preview.text), "* id │ 2\nname │ (null)");
+}
+
+#[test]
+fn expanded_row_preserves_multiline_values() {
+    // Given
+    let grid = ResultGrid::new(
+        vec!["note".to_owned(), "empty".to_owned()],
+        vec!["text".to_owned(), "text".to_owned()],
+        vec![vec!["one\n\nthree".to_owned(), String::new()]],
+    );
+    let mut state = expanded_row_state();
+
+    // When
+    let preview = state.preview_content(&grid, 40);
+
+    // Then
+    assert_eq!(
+        plain_text(&preview.text),
+        "note  │ one\n      │ \n      │ three\nempty │ "
+    );
+    assert_eq!(preview.line_count, 4);
+}
+
+#[test]
+fn expanded_row_formats_json_with_preview_highlighting() {
+    // Given
+    let grid = ResultGrid::new(
+        vec!["metadata".to_owned()],
+        vec!["jsonb".to_owned()],
+        vec![vec![r#"{"active":true}"#.to_owned()]],
+    );
+    let mut state = expanded_row_state();
+
+    // When
+    let preview = state.preview_content(&grid, 40);
+
+    // Then
+    assert_eq!(
+        plain_text(&preview.text),
+        "metadata │ {\n         │   \"active\": true\n         │ }"
+    );
+    assert!(
+        preview.text.lines[1]
+            .spans
+            .iter()
+            .any(|span| { span.content.contains("true") && span.style.fg.is_some() })
+    );
+}
+
+#[test]
+fn expanded_row_rewraps_values_when_width_changes() {
+    // Given
+    let grid = ResultGrid::new(
+        vec!["name".to_owned()],
+        vec!["text".to_owned()],
+        vec![vec!["abcdefghijk".to_owned()]],
+    );
+    let mut state = expanded_row_state();
+    state.preview_content(&grid, 40);
+
+    // When
+    let preview = state.preview_content(&grid, 14);
+
+    // Then
+    assert_eq!(plain_text(&preview.text), "name │ abcdefg\n     │ hijk");
+    assert_eq!(preview.line_count, 2);
+}
+
+#[test]
+fn expanded_row_wraps_wide_and_combining_characters_by_display_width() {
+    // Given
+    let grid = ResultGrid::new(
+        vec!["name".to_owned()],
+        vec!["text".to_owned()],
+        vec![vec!["界e\u{301}界界界".to_owned()]],
+    );
+    let mut state = expanded_row_state();
+
+    // When
+    let preview = state.preview_content(&grid, 14);
+
+    // Then
+    assert_eq!(
+        plain_text(&preview.text),
+        "name │ 界e\u{301}界界\n     │ 界"
+    );
+    assert_eq!(preview.text.width(), 14);
+}
+
+#[test]
+fn expanded_row_wraps_long_column_names_without_truncation() {
+    // Given
+    let grid = ResultGrid::new(
+        vec!["long_column".to_owned()],
+        vec!["text".to_owned()],
+        vec![vec!["value".to_owned()]],
+    );
+    let mut state = expanded_row_state();
+
+    // When
+    let preview = state.preview_content(&grid, 14);
+
+    // Then
+    assert_eq!(
+        plain_text(&preview.text),
+        "long_ │ value\ncolum │ \nn     │ "
+    );
+}
+
+#[test]
+fn expanded_row_stacks_fields_in_very_narrow_panes() {
+    // Given
+    let grid = ResultGrid::new(
+        vec!["name".to_owned()],
+        vec!["text".to_owned()],
+        vec![vec!["Alice".to_owned()]],
+    );
+    let mut state = expanded_row_state();
+
+    // When
+    let preview = state.preview_content(&grid, 4);
+
+    // Then
+    assert_eq!(plain_text(&preview.text), "name\nAlic\ne");
+    assert_eq!(preview.line_count, 3);
+}
+
+#[test]
+fn value_preview_title_identifies_selected_column_and_editability()
+-> Result<(), std::convert::Infallible> {
+    // Given
+    let grid = editable_grid();
+    let mut state = GridViewState {
+        preview_open: true,
+        selected_col: 1,
+        ..GridViewState::new()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+    // When
+    terminal.draw(|frame| {
+        render_result_grid(frame, &grid, &mut state, &TuiKeybindings::default());
+    })?;
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+
+    // Then
+    assert!(rendered.contains("Value Preview: name [editable]"));
+    Ok(())
+}
+
+#[test]
+fn value_preview_title_marks_active_edit() -> Result<(), std::convert::Infallible> {
+    // Given
+    let grid = editable_grid();
+    let mut state = GridViewState {
+        preview_open: true,
+        focus: Focus::Preview,
+        selected_col: 1,
+        mode: ViewMode::Edit(Box::new(PreviewEdit::new(0, 1, "Alice".to_owned()))),
+        ..GridViewState::new()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+
+    // When
+    terminal.draw(|frame| {
+        render_result_grid(frame, &grid, &mut state, &TuiKeybindings::default());
+    })?;
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+
+    // Then
+    assert!(rendered.contains("Value Preview: name [editing]"));
+    Ok(())
+}
+
+#[test]
+fn expanded_row_renders_in_existing_preview_pane() -> Result<(), std::convert::Infallible> {
+    // Given
+    let grid = test_grid(4, 2);
+    let mut state = expanded_row_state();
+    state.selected_row = 1;
+    let mut terminal = Terminal::new(TestBackend::new(44, 24))?;
+
+    // When
+    terminal.draw(|frame| {
+        render_result_grid(frame, &grid, &mut state, &TuiKeybindings::default());
+    })?;
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+
+    // Then
+    assert!(rendered.contains("Row Preview: 2/2"));
+    assert!(rendered.contains("column4 │ r2c4"));
+    assert_eq!(state.visible_cols, 1);
+    Ok(())
+}
+
+#[test]
+fn expanded_row_render_clamps_scroll_to_last_visible_fields() -> Result<(), std::convert::Infallible>
+{
+    // Given
+    let grid = test_grid(12, 2);
+    let mut state = expanded_row_state();
+    state.focus = Focus::Preview;
+    state.preview_scroll = 100;
+    let mut terminal = Terminal::new(TestBackend::new(44, 12))?;
+
+    // When
+    terminal.draw(|frame| {
+        render_result_grid(frame, &grid, &mut state, &TuiKeybindings::default());
+    })?;
+    let rendered = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+
+    // Then
+    assert!(rendered.contains("column12 │ r1c12"));
+    assert_eq!(state.preview_scroll, 12 - state.visible_preview_rows);
+    Ok(())
+}
+
+fn expanded_row_state() -> GridViewState {
+    GridViewState {
+        preview_open: true,
+        preview_mode: PreviewMode::Row,
+        ..GridViewState::new()
+    }
 }
 
 fn test_grid(column_count: usize, row_count: usize) -> ResultGrid {

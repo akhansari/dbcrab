@@ -645,3 +645,42 @@ fn default_keybindings_include_preview_controls() {
     assert_eq!(update_action, Some(TuiAction::UpdateRow));
     assert_eq!(yank_action, Some(TuiAction::YankCell));
 }
+
+#[test]
+fn default_e_binding_toggles_row_preview() {
+    // Given
+    let keybindings = TuiKeybindings::default();
+    let key = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE);
+
+    // When
+    let action = keybindings.action_for(key);
+
+    // Then
+    assert_eq!(action, Some(TuiAction::ToggleRowPreview));
+}
+
+#[test]
+fn row_preview_binding_can_be_customized() -> Result<(), String> {
+    // Given
+    let text = "keybindings { tui { toggle-row-preview v } }";
+
+    // When
+    let config = parse_config(text)?;
+
+    // Then
+    assert_eq!(
+        config
+            .keybindings
+            .tui
+            .action_for(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE)),
+        Some(TuiAction::ToggleRowPreview)
+    );
+    assert_eq!(
+        config
+            .keybindings
+            .tui
+            .action_for(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)),
+        None
+    );
+    Ok(())
+}

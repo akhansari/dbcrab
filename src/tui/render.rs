@@ -15,7 +15,10 @@ use crate::{
     render::ResultGrid,
 };
 
-use super::state::{Focus, GridViewState, human_position};
+use super::{
+    preview::PreviewMode,
+    state::{Focus, GridViewState, human_position},
+};
 
 pub(super) fn render_result_grid(
     frame: &mut Frame<'_>,
@@ -154,10 +157,18 @@ pub(super) fn render_result_grid(
 }
 
 fn preview_title(grid: &ResultGrid, state: &GridViewState) -> String {
-    let title = grid
-        .columns()
-        .get(state.selected_col)
-        .map_or_else(|| "Preview".to_owned(), ToOwned::to_owned);
+    if state.preview_mode == PreviewMode::Row {
+        return format!(
+            "Row Preview: {}/{}",
+            human_position(state.selected_row, grid.row_count()),
+            grid.row_count()
+        );
+    }
+
+    let title = grid.columns().get(state.selected_col).map_or_else(
+        || "Value Preview".to_owned(),
+        |name| format!("Value Preview: {name}"),
+    );
 
     if state.is_editing() {
         format!("{title} [editing]")
@@ -222,16 +233,25 @@ pub(super) fn status_line(
                 &mut controls,
                 keybindings,
                 TuiAction::TogglePreview,
-                "preview",
+                "Value Preview",
             );
         }
         if grid.row_count() > 0 && grid.column_count() > 0 {
+            push_control(
+                &mut controls,
+                keybindings,
+                TuiAction::ToggleRowPreview,
+                "Row Preview",
+            );
             push_control(&mut controls, keybindings, TuiAction::YankCell, "yank");
         }
         if selected_cell_editable {
             push_control(&mut controls, keybindings, TuiAction::EditCell, "edit");
         }
-        if state.focus == Focus::Preview && selected_cell_nullable {
+        if state.focus == Focus::Preview
+            && state.preview_mode == PreviewMode::Cell
+            && selected_cell_nullable
+        {
             push_control(&mut controls, keybindings, TuiAction::StageNull, "NULL");
         }
         if state.preview_open {
