@@ -1141,6 +1141,34 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_completion_resolves_alias_for_table_with_dollar_sign() {
+        // Given
+        let line = "select v. from ventes$2026 as v";
+        let catalog = Catalog::from_parts(
+            vec!["main".into()],
+            vec![TableInfo {
+                schema: "main".into(),
+                name: "ventes$2026".into(),
+                kind: "r".into(),
+            }],
+            vec![ColumnInfo {
+                schema: "main".into(),
+                table: "ventes$2026".into(),
+                name: "total".into(),
+                data_type: "integer".into(),
+            }],
+        );
+        let mut completer = SqlCompleter::with_dialect(shared_catalog(catalog), SqlDialect::Sqlite);
+
+        // When
+        let result = completer.complete(line, "select v.".len());
+
+        // Then
+        assert_eq!(result.suggestions().len(), 1);
+        assert_eq!(result.suggestions()[0].value, "total");
+    }
+
+    #[test]
     fn fuzzy_abbreviations_are_not_replaced_by_a_shared_prefix() {
         use reedline::{ColumnarMenu, Editor, InputMode, Menu, MenuBuilder, UndoBehavior};
 

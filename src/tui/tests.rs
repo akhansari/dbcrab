@@ -17,9 +17,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Terminal,
     backend::TestBackend,
+    buffer::Buffer,
     layout::Rect,
-    style::{Color, Modifier},
+    style::{Color, Modifier, Style},
     text::Text,
+    widgets::{Paragraph, Widget},
 };
 use ratatui_textarea::{CursorMove, DataCursor};
 use std::ops::Range;
@@ -1114,6 +1116,24 @@ fn json_preview_is_pretty_printed_and_colored() {
             .iter()
             .any(|line| line.spans.iter().any(|span| span.style.fg.is_some()))
     );
+}
+
+#[test]
+fn json_preview_keeps_widget_background_after_colored_value() {
+    // Given
+    let text = preview_text("[true,false]", "jsonb");
+    let area = Rect::new(0, 0, 12, 4);
+    let mut buffer = Buffer::empty(area);
+
+    // When
+    Paragraph::new(text)
+        .style(Style::new().bg(Color::Blue))
+        .render(area, &mut buffer);
+
+    // Then
+    let comma = &buffer[(6, 1)];
+    assert_eq!(comma.symbol(), ",");
+    assert_eq!(comma.bg, Color::Blue);
 }
 
 #[test]

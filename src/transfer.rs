@@ -1113,6 +1113,32 @@ mod tests {
     }
 
     #[test]
+    fn export_query_preserves_quoted_names_in_table_subquery() -> AppResult<()> {
+        // Given
+        let query = r#"select * from (table "Sales"."Order" limit 10) as t"#;
+
+        // When
+        let normalized = normalize_export_query(query)?;
+
+        // Then
+        assert!(normalized.contains(r#"TABLE "Sales"."Order" LIMIT 10"#));
+        Ok(())
+    }
+
+    #[test]
+    fn export_query_does_not_turn_double_negation_into_a_comment() -> AppResult<()> {
+        // Given
+        let query = "select - -1";
+
+        // When
+        let normalized = normalize_export_query(query)?;
+
+        // Then
+        assert!(!normalized.contains("--"), "{normalized}");
+        Ok(())
+    }
+
+    #[test]
     fn export_query_rejects_multiple_statements() {
         // Given
         let query = "select 1; select 2";
