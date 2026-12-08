@@ -1,19 +1,20 @@
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, PgPool, SqlitePool};
 
 use crate::{
     catalog::{Catalog, SharedCatalog},
     config::ConfigSource,
+    connection::{DatabasePool, sqlite},
     errors::{AppError, AppResult, sql_error_details},
     meta::{self, CommandOutcome, MetaOutput, MetaSection},
     named_sql::{
         NamedExecutionCompletion, NamedExecutionError, NamedSqlContext, NamedStatementOutput,
         NamedStatementResult, execute_prepared,
     },
-    render::{CellValue, ResultGrid},
-    sql::{is_read_only_statement, likely_returns_rows, split_complete_statements},
+    render::{CellValue, ResultGrid, SqliteValueKind},
+    sql::{SqlDialect, is_read_only_statement, likely_returns_rows},
 };
 
 pub const DEFAULT_MAX_ROWS: usize = 1000;
@@ -88,12 +89,23 @@ pub struct AgentCommandError {
 }
 
 pub async fn execute_sql(
+    pool: &DatabasePool,
+    input: &str,
+    options: &AgentOptions,
+) -> AppResult<AgentOutput> {
+    let statement = single_statement(pool.dialect(), input)?;
+    match pool {
+        DatabasePool::Postgres(pool) => execute_postgres(pool, &statement, options).await,
+        DatabasePool::Sqlite(pool) => execute_sqlite(pool, &statement, options).await,
+    }
+}
+
+async fn execute_postgres(
     pool: &PgPool,
     statement: &str,
     options: &AgentOptions,
 ) -> AppResult<AgentOutput> {
-    let statement = single_statement(statement)?;
-    if options.read_only && !is_read_only_statement(&statement) {
+    if options.read_only && !is_read_only_statement(statement) {
         return Err(AppError::message(
             "read-only agent mode only allows SELECT, WITH, SHOW, VALUES, TABLE, and EXPLAIN; pass --allow-write to run mutating SQL",
         ));
@@ -111,13 +123,13 @@ pub async fn execute_sql(
         .execute(&mut *tx)
         .await?;
 
-    let result = if likely_returns_rows(&statement) {
-        let rows = sqlx::query(AssertSqlSafe(statement.clone()))
+    let result = if likely_returns_rows(statement) {
+        let rows = sqlx::query(AssertSqlSafe(statement))
             .fetch_all(&mut *tx)
             .await?;
         AgentStatementResult::Rows(ResultGrid::from_rows(&rows))
     } else {
-        let result = sqlx::query(AssertSqlSafe(statement.clone()))
+        let result = sqlx::query(AssertSqlSafe(statement))
             .execute(&mut *tx)
             .await?;
         AgentStatementResult::RowsAffected {
@@ -137,8 +149,31 @@ pub async fn execute_sql(
     }))
 }
 
+async fn execute_sqlite(
+    pool: &SqlitePool,
+    statement: &str,
+    options: &AgentOptions,
+) -> AppResult<AgentOutput> {
+    if options.read_only {
+        sqlite::require_read_only(statement)?;
+    }
+    let timeout = sqlite::parse_timeout(&options.statement_timeout)?;
+    let started = Instant::now();
+    let mut connection = pool.acquire().await?;
+    let result = match sqlite::execute(&mut connection, statement, &[], timeout).await? {
+        sqlite::StatementResult::Rows(grid) => AgentStatementResult::Rows(grid),
+        sqlite::StatementResult::RowsAffected(rows_affected) => {
+            AgentStatementResult::RowsAffected { rows_affected }
+        }
+    };
+    Ok(AgentOutput::Statement(AgentStatementOutput {
+        elapsed_ms: started.elapsed().as_millis(),
+        result,
+    }))
+}
+
 pub async fn execute_command(
-    pool: &PgPool,
+    pool: &DatabasePool,
     catalog: &SharedCatalog,
     named_sql: Option<&NamedSqlContext>,
     config_source: Option<&ConfigSource>,
@@ -259,9 +294,10 @@ pub fn render_error(
 }
 
 pub fn agent_guide() -> &'static str {
-    r#"Prefer DBCrab for PostgreSQL inspection/querying:
+    r#"Prefer DBCrab for PostgreSQL and SQLite inspection/querying:
 - CLI help: `dbcrab --help`.
 - SQL: `dbcrab <conn> -e="<one SQL statement>"`.
+- SQLite: pass a file path, `sqlite://path.db`, or `:memory:` as <conn>.
 - Commands list: `dbcrab <conn> -:=help`. Run commands: `dbcrab <conn> -:="<command>"`.
 - Defaults: read-only, --format compact, --max-rows 1000, --statement-timeout 10s.
 - --max-rows limits output only; use SQL WHERE/LIMIT to bound results.
@@ -276,8 +312,8 @@ fn status_output(elapsed_ms: u128, status: impl Into<String>) -> AgentOutput {
     }
 }
 
-fn single_statement(input: &str) -> AppResult<String> {
-    let (mut statements, rest) = split_complete_statements(input);
+fn single_statement(dialect: SqlDialect, input: &str) -> AppResult<String> {
+    let (mut statements, rest) = dialect.split_complete_statements(input);
     let rest = rest.trim();
 
     match (statements.len(), rest.is_empty()) {
@@ -462,7 +498,17 @@ fn cell_json(cell: &CellValue, data_type: &str) -> Value {
         return Value::Null;
     };
 
-    match data_type.to_ascii_lowercase().as_str() {
+    let declared_type;
+    let data_type = match cell {
+        CellValue::Sqlite(_, SqliteValueKind::Integer) => "integer",
+        CellValue::Sqlite(_, SqliteValueKind::Real) => "real",
+        CellValue::Sqlite(_, SqliteValueKind::Text | SqliteValueKind::Blob) => return json!(text),
+        _ => {
+            declared_type = data_type.to_ascii_lowercase();
+            &declared_type
+        }
+    };
+    match data_type {
         "bool" | "boolean" => text
             .parse::<bool>()
             .map(Value::Bool)
@@ -564,7 +610,7 @@ fn is_truncated(grid: &ResultGrid, max_rows: usize) -> bool {
 fn compact_cell(cell: &CellValue) -> String {
     match cell {
         CellValue::Null => "\\N".to_owned(),
-        CellValue::Text(text) => text
+        CellValue::Text(text) | CellValue::Sqlite(text, _) => text
             .replace('\\', "\\\\")
             .replace('\t', "\\t")
             .replace('\n', "\\n")
@@ -814,7 +860,7 @@ mod tests {
         let input = "select 1";
 
         // When
-        let statement = single_statement(input);
+        let statement = single_statement(SqlDialect::Postgres, input);
 
         // Then
         assert_eq!(
@@ -829,7 +875,7 @@ mod tests {
         let input = "select 1; select 2;";
 
         // When
-        let statement = single_statement(input);
+        let statement = single_statement(SqlDialect::Postgres, input);
 
         // Then
         assert!(statement.is_err());

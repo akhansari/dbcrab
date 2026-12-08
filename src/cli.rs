@@ -41,7 +41,7 @@ where
 {
     let matches = Command::new("dbcrab")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Modern REPL-first PostgreSQL client.")
+        .about("Modern REPL-first PostgreSQL and SQLite client.")
         .arg(
             Arg::new("default-config")
                 .long("default-config")
@@ -111,7 +111,7 @@ where
         .arg(
             Arg::new("statement-timeout")
                 .long("statement-timeout")
-                .help("PostgreSQL statement_timeout for non-interactive SQL and named SQL")
+                .help("Statement timeout for non-interactive SQL and named SQL, e.g. 250ms or 10s")
                 .value_name("TIMEOUT")
                 .default_value(DEFAULT_STATEMENT_TIMEOUT),
         )
@@ -123,7 +123,9 @@ where
         )
         .arg(
             Arg::new("connection")
-                .help("PostgreSQL connection string, for example postgres://user@localhost/db")
+                .help(
+                    "Database URL or SQLite file path, e.g. postgres://user@localhost/db or app.db",
+                )
                 .required_unless_present_any(["default-config", "config-schema", "agent-guide"])
                 .index(1),
         )

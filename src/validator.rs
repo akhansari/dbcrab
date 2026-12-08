@@ -1,12 +1,12 @@
 use reedline::{ValidationResult, Validator};
 
-use crate::sql::split_complete_statements;
+use crate::sql::SqlDialect;
 
-pub struct SqlValidator;
+pub struct SqlValidator(pub SqlDialect);
 
 impl Validator for SqlValidator {
     fn validate(&self, line: &str) -> ValidationResult {
-        if is_complete_sql_input(line) {
+        if is_complete_sql_input(self.0, line) {
             ValidationResult::Complete
         } else {
             ValidationResult::Incomplete
@@ -14,12 +14,12 @@ impl Validator for SqlValidator {
     }
 }
 
-pub fn is_complete_sql_input(input: &str) -> bool {
+fn is_complete_sql_input(dialect: SqlDialect, input: &str) -> bool {
     if input.trim().is_empty() {
         return true;
     }
 
-    let (statements, rest) = split_complete_statements(input);
+    let (statements, rest) = dialect.split_complete_statements(input);
     !statements.is_empty() && rest.trim().is_empty()
 }
 
@@ -33,7 +33,7 @@ mod tests {
         let input = "   ";
 
         // When
-        let complete = is_complete_sql_input(input);
+        let complete = is_complete_sql_input(SqlDialect::Postgres, input);
 
         // Then
         assert!(complete);
@@ -45,7 +45,7 @@ mod tests {
         let input = "select 1";
 
         // When
-        let complete = is_complete_sql_input(input);
+        let complete = is_complete_sql_input(SqlDialect::Postgres, input);
 
         // Then
         assert!(!complete);
@@ -57,7 +57,7 @@ mod tests {
         let input = "select 1;\nselect 2";
 
         // When
-        let complete = is_complete_sql_input(input);
+        let complete = is_complete_sql_input(SqlDialect::Postgres, input);
 
         // Then
         assert!(!complete);
@@ -69,7 +69,7 @@ mod tests {
         let input = "select ';'";
 
         // When
-        let complete = is_complete_sql_input(input);
+        let complete = is_complete_sql_input(SqlDialect::Postgres, input);
 
         // Then
         assert!(!complete);
@@ -81,7 +81,7 @@ mod tests {
         let input = "select *\nfrom users\nwhere id = 1;";
 
         // When
-        let complete = is_complete_sql_input(input);
+        let complete = is_complete_sql_input(SqlDialect::Postgres, input);
 
         // Then
         assert!(complete);

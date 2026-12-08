@@ -1,3 +1,5 @@
+mod sqlite;
+
 use std::{
     collections::HashSet,
     env,
@@ -17,11 +19,13 @@ use sqlx::{PgPool, Row};
 use crate::{
     catalog::{Catalog, SharedCatalog, quote_identifier},
     config::ConfigSource,
+    connection::DatabasePool,
     errors::{AppError, AppResult},
     named_sql::{
         NamedSql, NamedSqlContext, NamedSqlScope, NamedValue, PreparedNamedSql, parse_named_value,
     },
     render::{CellValue, ResultGrid},
+    sql::SqlDialect,
     transfer::{self, ExportOptions, ImportOptions, TransferSummary},
 };
 
@@ -332,7 +336,7 @@ enum ParsedCommand {
     Quit,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct CommandInfo {
     name: &'static str,
     usage: &'static str,
@@ -367,7 +371,7 @@ struct Candidate {
 
 pub async fn execute(
     input: &str,
-    pool: &PgPool,
+    pool: &DatabasePool,
     completion_catalog: &SharedCatalog,
     named_sql: &NamedSqlContext,
     config_source: &ConfigSource,
@@ -385,7 +389,7 @@ pub async fn execute(
 
 pub async fn execute_unattended(
     input: &str,
-    pool: &PgPool,
+    pool: &DatabasePool,
     completion_catalog: &SharedCatalog,
     named_sql: Option<&NamedSqlContext>,
     config_source: Option<&ConfigSource>,
@@ -410,7 +414,7 @@ enum MetadataMode {
 
 async fn execute_with_metadata_mode(
     input: &str,
-    pool: &PgPool,
+    pool: &DatabasePool,
     completion_catalog: &SharedCatalog,
     named_sql: Option<&NamedSqlContext>,
     config_source: Option<&ConfigSource>,
@@ -418,8 +422,11 @@ async fn execute_with_metadata_mode(
 ) -> AppResult<CommandOutcome> {
     match parse_command(input)? {
         ParsedCommand::None => Ok(CommandOutcome::None),
-        ParsedCommand::Help(command) => Ok(output(help_output(command.as_deref()))),
-        ParsedCommand::Connection => Ok(output(connection_output(pool).await?)),
+        ParsedCommand::Help(command) => Ok(output(help_output(pool.dialect(), command.as_deref()))),
+        ParsedCommand::Connection => Ok(output(match pool {
+            DatabasePool::Postgres(pool) => connection_output(pool).await?,
+            DatabasePool::Sqlite(pool) => sqlite::connection_output(pool).await?,
+        })),
         ParsedCommand::Session => {
             let named_sql = require_named_sql_context(named_sql)?;
             let config_source = require_config_source(config_source)?;
@@ -430,17 +437,30 @@ async fn execute_with_metadata_mode(
             kind,
             filter,
             system,
-        } => Ok(output(list_output(pool, kind, &filter, system).await?)),
+        } => Ok(output(match pool {
+            DatabasePool::Postgres(pool) => list_output(pool, kind, &filter, system).await?,
+            DatabasePool::Sqlite(pool) => sqlite::list_output(pool, kind, &filter, system).await?,
+        })),
         ParsedCommand::Describe {
             target,
             kind,
             system,
-        } => Ok(output(describe_output(pool, &target, kind, system).await?)),
+        } => Ok(output(match pool {
+            DatabasePool::Postgres(pool) => describe_output(pool, &target, kind, system).await?,
+            DatabasePool::Sqlite(pool) => {
+                sqlite::describe_output(pool, &target, kind, system).await?
+            }
+        })),
         ParsedCommand::Source {
             target,
             kind,
             system,
-        } => Ok(output(source_output(pool, &target, kind, system).await?)),
+        } => Ok(output(match pool {
+            DatabasePool::Postgres(pool) => source_output(pool, &target, kind, system).await?,
+            DatabasePool::Sqlite(pool) => {
+                sqlite::source_output(pool, &target, kind, system).await?
+            }
+        })),
         ParsedCommand::ImportTable { target, options } => {
             if matches!(
                 metadata_mode,
@@ -451,14 +471,14 @@ async fn execute_with_metadata_mode(
                 ));
             }
             Ok(output(vec![transfer_section(
-                transfer::import_table(pool, &target, options).await?,
+                transfer::import_table(pool.postgres()?, &target, options).await?,
             )]))
         }
         ParsedCommand::ExportTable { target, options } => Ok(output(vec![transfer_section(
-            transfer::export_table(pool, &target, options).await?,
+            transfer::export_table(pool.postgres()?, &target, options).await?,
         )])),
         ParsedCommand::ExportQuery { query, options } => Ok(output(vec![transfer_section(
-            transfer::export_query(pool, &query, options).await?,
+            transfer::export_query(pool.postgres()?, &query, options).await?,
         )])),
         ParsedCommand::NamedRun { name, values } => {
             let named_sql = require_named_sql_context(named_sql)?;
@@ -1374,7 +1394,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
 }
 
 async fn refresh_output(
-    pool: &PgPool,
+    pool: &DatabasePool,
     completion_catalog: &SharedCatalog,
     metadata_mode: MetadataMode,
 ) -> AppResult<CommandOutcome> {
@@ -1904,11 +1924,21 @@ fn find_unquoted(input: &str, needle: char) -> Option<usize> {
     None
 }
 
-fn help_output(command: Option<&str>) -> Vec<MetaSection> {
+fn available_commands(dialect: SqlDialect) -> impl Iterator<Item = CommandInfo> {
+    COMMANDS
+        .iter()
+        .copied()
+        .filter_map(move |info| match dialect {
+            SqlDialect::Postgres => Some(info),
+            SqlDialect::Sqlite => sqlite::command_info(info),
+        })
+}
+
+fn help_output(dialect: SqlDialect, command: Option<&str>) -> Vec<MetaSection> {
+    let commands = available_commands(dialect);
     match command {
         Some(command) => {
-            let rows = COMMANDS
-                .iter()
+            let rows = commands
                 .filter(|info| info.name == command)
                 .map(command_info_row)
                 .collect::<Vec<_>>();
@@ -1923,7 +1953,7 @@ fn help_output(command: Option<&str>) -> Vec<MetaSection> {
         }
         None => vec![section(
             "Help",
-            ResultGrid::from_records(help_columns(), COMMANDS.iter().map(command_info_row)),
+            ResultGrid::from_records(help_columns(), commands.map(command_info_row)),
         )],
     }
 }
@@ -1932,7 +1962,7 @@ fn help_columns() -> [&'static str; 5] {
     ["command", "usage", "description", "flags", "examples"]
 }
 
-fn command_info_row(info: &CommandInfo) -> [String; 5] {
+fn command_info_row(info: CommandInfo) -> [String; 5] {
     [
         info.name.to_owned(),
         info.usage.to_owned(),
@@ -1961,18 +1991,21 @@ fn command_suggestions_with_named(
     let subcommand = words_before.get(1).copied();
     let previous = words_before.last().copied();
 
+    let dialect = named_sql.map_or(SqlDialect::Postgres, NamedSqlContext::dialect);
+    let mut commands = available_commands(dialect);
     let candidates = if span.start == 0 {
-        COMMANDS
-            .iter()
+        commands
             .filter(|info| crate::fuzzy::find(info.name, prefix).is_some())
             .map(|info| command_suggestion(info.name, info.description, span, true))
             .collect::<Vec<_>>()
+    } else if dialect == SqlDialect::Sqlite && !commands.any(|info| info.name == command) {
+        Vec::new()
     } else if matches!(command, "import" | "export") && words_before.len() == 1 {
         transfer_subcommand_suggestions(command, prefix, span)
     } else if command == "named" && words_before.len() == 1 {
         named_subcommand_suggestions(prefix, span)
     } else if prefix.starts_with('-') {
-        flag_suggestions(command, subcommand, prefix, span)
+        flag_suggestions(dialect, command, subcommand, prefix, span)
     } else if (command == "run" && words_before.len() == 1)
         || (command == "named"
             && words_before.len() == 2
@@ -2084,11 +2117,22 @@ fn command_suggestion(
 }
 
 fn flag_suggestions(
+    dialect: SqlDialect,
     command: &str,
     subcommand: Option<&str>,
     prefix: &str,
     span: Span,
 ) -> Vec<Suggestion> {
+    if dialect == SqlDialect::Sqlite && command != "named" {
+        return available_commands(dialect)
+            .find(|info| info.name == command)
+            .into_iter()
+            .flat_map(|info| info.flags.split_ascii_whitespace())
+            .map(|flag| flag.trim_end_matches(','))
+            .filter(|flag| crate::fuzzy::find(flag, prefix).is_some())
+            .map(|flag| command_suggestion(flag, "flag", span, true))
+            .collect();
+    }
     let flags = match (command, subcommand) {
         ("describe", _) => DESCRIBE_FLAGS,
         ("source", _) => SOURCE_FLAGS,

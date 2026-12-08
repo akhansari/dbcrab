@@ -135,20 +135,20 @@ pub(super) fn build_update_statement(
             let info = grid
                 .column_update_info(*column)
                 .ok_or_else(|| "selected row is not editable".to_owned())?;
-            Ok(match value {
-                CellValue::Null => format!(
+            Ok(match value.as_text() {
+                None => format!(
                     "{} = NULL::{}",
                     quote_identifier(&info.column_name),
                     info.data_type
                 ),
-                CellValue::Text(value) => {
+                Some(value) => {
                     let clause = format!(
                         "{} = ${next_bind}::text::{}",
                         quote_identifier(&info.column_name),
                         info.data_type
                     );
                     next_bind += 1;
-                    binds.push(value.clone());
+                    binds.push(value.to_owned());
                     clause
                 }
             })

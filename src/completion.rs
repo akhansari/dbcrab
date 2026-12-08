@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use nu_ansi_term::{Color, Style};
 use reedline::{Completer, CompletionResult, Span, Suggestion};
 use sqlparser::{
-    dialect::PostgreSqlDialect,
+    dialect::{Dialect, PostgreSqlDialect, SQLiteDialect},
     keywords::Keyword,
     tokenizer::{Token, Tokenizer},
 };
@@ -12,17 +12,23 @@ use crate::{
     catalog::{
         Catalog, ColumnInfo, SharedCatalog, TableInfo, normalize_typed_identifier, quote_identifier,
     },
-    sql::SQL_KEYWORDS,
+    sql::SqlDialect,
 };
 
 #[derive(Clone)]
 pub struct SqlCompleter {
     catalog: SharedCatalog,
+    dialect: SqlDialect,
 }
 
 impl SqlCompleter {
+    #[cfg(test)]
     pub fn new(catalog: SharedCatalog) -> Self {
-        Self { catalog }
+        Self::with_dialect(catalog, SqlDialect::Postgres)
+    }
+
+    pub fn with_dialect(catalog: SharedCatalog, dialect: SqlDialect) -> Self {
+        Self { catalog, dialect }
     }
 
     #[cfg(test)]
@@ -34,9 +40,9 @@ impl SqlCompleter {
     }
 
     fn suggestions(&self, line: &str, pos: usize) -> Vec<Suggestion> {
-        let request = CompletionRequest::new(line.to_owned(), pos);
+        let request = CompletionRequest::new(line, pos, self.dialect);
         let candidates = self.catalog.read().map_or_else(
-            |_| keyword_candidates(&request.input),
+            |_| keyword_candidates(self.dialect, &request.input),
             |catalog| candidates_for_request(&catalog, &request),
         );
 
@@ -52,6 +58,7 @@ impl Completer for SqlCompleter {
 
 #[derive(Debug, Clone)]
 struct CompletionRequest {
+    dialect: SqlDialect,
     input: CompletionInput,
     tokens: Vec<Token>,
     before_cursor_tokens: Vec<Token>,
@@ -59,17 +66,18 @@ struct CompletionRequest {
 }
 
 impl CompletionRequest {
-    fn new(line: String, pos: usize) -> Self {
-        let pos = clamp_to_char_boundary(&line, pos);
-        let input = CompletionInput::new(&line, pos);
+    fn new(line: &str, pos: usize, dialect: SqlDialect) -> Self {
+        let pos = clamp_to_char_boundary(line, pos);
+        let input = CompletionInput::new(line, pos, dialect);
         let before_cursor = &line[..input.replacement_span.start];
         let after_cursor = &line[input.replacement_span.end..];
 
         Self {
+            dialect,
             input,
-            tokens: significant_tokens(&line),
-            before_cursor_tokens: significant_tokens(before_cursor),
-            after_cursor_tokens: significant_tokens(after_cursor),
+            tokens: significant_tokens_for(dialect, line),
+            before_cursor_tokens: significant_tokens_for(dialect, before_cursor),
+            after_cursor_tokens: significant_tokens_for(dialect, after_cursor),
         }
     }
 }
@@ -83,30 +91,50 @@ struct CompletionInput {
 }
 
 impl CompletionInput {
-    fn new(line: &str, pos: usize) -> Self {
+    fn new(line: &str, pos: usize, dialect: SqlDialect) -> Self {
         let pos = clamp_to_char_boundary(line, pos);
-        let token_start = current_token_start(line, pos);
-        let token = &line[token_start..pos];
-
-        if let Some(dot) = last_unquoted_dot(token) {
-            Self::from_parts(
-                token[dot + 1..].to_owned(),
-                Some(token[..dot].to_owned()),
-                Span::new(token_start + dot + 1, pos),
-            )
-        } else {
-            Self::from_parts(token.to_owned(), None, Span::new(token_start, pos))
+        let mut start = 0;
+        let mut dot = None;
+        let mut end = pos;
+        let mut chars = line.char_indices().peekable();
+        while let Some((index, ch)) = chars.next() {
+            if index >= pos {
+                break;
+            }
+            if dialect == SqlDialect::Sqlite
+                && let Some(len) = sqlite_comment_len(&line[index..])
+            {
+                let comment_end = index + len;
+                while chars.next_if(|&(i, _)| i < comment_end).is_some() {}
+                start = comment_end.min(pos);
+                dot = None;
+            } else if let Some(close) = quote_delimiter(ch, dialect) {
+                while let Some((index, quoted)) = chars.next() {
+                    if quoted == close {
+                        if close != ']' && chars.next_if(|&(_, next)| next == close).is_some() {
+                            continue;
+                        }
+                        if index >= pos && ch != '\'' {
+                            end = index + close.len_utf8();
+                        }
+                        break;
+                    }
+                }
+            } else if ch == '.' {
+                dot = Some(index);
+            } else if is_token_separator(ch) {
+                start = index + ch.len_utf8();
+                dot = None;
+            }
         }
-    }
-
-    fn from_parts(prefix: String, qualifier: Option<String>, replacement_span: Span) -> Self {
-        let normalized_prefix = normalize_typed_identifier(&prefix);
-
+        let qualifier = dot.map(|index| normalize_prefix(&line[start..index], dialect));
+        let start = dot.map_or(start, |index| index + 1);
+        let prefix = &line[start..pos];
         Self {
-            prefix,
-            normalized_prefix,
+            prefix: prefix.to_owned(),
+            normalized_prefix: normalize_prefix(prefix, dialect),
             qualifier,
-            replacement_span,
+            replacement_span: Span::new(start, end),
         }
     }
 
@@ -243,6 +271,7 @@ fn candidates_for_request(catalog: &Catalog, request: &CompletionRequest) -> Vec
     if let Some(qualifier) = request.input.qualifier.as_deref() {
         qualified_candidates(
             catalog,
+            request.dialect,
             qualifier,
             &request.input,
             &table_references.aliases,
@@ -253,21 +282,24 @@ fn candidates_for_request(catalog: &Catalog, request: &CompletionRequest) -> Vec
             CompletionContext::Column => {
                 column_candidates(catalog, &request.input, &table_references.visible)
             }
-            CompletionContext::Broad => {
-                broad_candidates(catalog, &request.input, &table_references.visible)
-            }
+            CompletionContext::Broad => broad_candidates(
+                catalog,
+                request.dialect,
+                &request.input,
+                &table_references.visible,
+            ),
         }
     }
 }
 
 fn qualified_candidates(
     catalog: &Catalog,
+    dialect: SqlDialect,
     qualifier: &str,
     input: &CompletionInput,
     aliases: &HashMap<String, TableRef>,
 ) -> Vec<Candidate> {
-    let normalized = normalize_typed_identifier(qualifier);
-    let alias_key = normalized.to_ascii_lowercase();
+    let alias_key = qualifier.to_ascii_lowercase();
 
     if let Some(table_ref) = aliases.get(&alias_key) {
         return catalog
@@ -278,16 +310,16 @@ fn qualified_candidates(
             .collect();
     }
 
-    if catalog.schema_exists(&normalized) {
+    if catalog.schema_exists(qualifier) {
         return catalog
-            .tables_in_schema(&normalized)
+            .tables_in_schema(qualifier)
             .into_iter()
             .filter(|table| identifier_matches_input_prefix(&table.name, input))
             .map(|table| table_candidate(table).with_sort_priority(SCOPED_RELATION_PRIORITY))
             .collect();
     }
 
-    if let Some(table) = catalog.find_table(None, &normalized) {
+    if let Some(table) = catalog.find_table(None, qualifier) {
         return catalog
             .columns_for_table(Some(&table.schema), &table.name)
             .into_iter()
@@ -296,7 +328,7 @@ fn qualified_candidates(
             .collect();
     }
 
-    broad_candidates(catalog, input, &[])
+    broad_candidates(catalog, dialect, input, &[])
 }
 
 fn relation_candidates(catalog: &Catalog, input: &CompletionInput) -> Vec<Candidate> {
@@ -354,10 +386,11 @@ fn column_candidates(
 
 fn broad_candidates(
     catalog: &Catalog,
+    dialect: SqlDialect,
     input: &CompletionInput,
     visible_relations: &[TableRef],
 ) -> Vec<Candidate> {
-    let mut candidates = keyword_candidates(input);
+    let mut candidates = keyword_candidates(dialect, input);
     candidates.extend(relation_candidates(catalog, input));
     candidates.extend(column_candidates(catalog, input, visible_relations));
     candidates
@@ -446,9 +479,9 @@ fn merged_description(descriptions: &[String]) -> Option<String> {
     }
 }
 
-fn keyword_candidates(input: &CompletionInput) -> Vec<Candidate> {
-    SQL_KEYWORDS
-        .iter()
+fn keyword_candidates(dialect: SqlDialect, input: &CompletionInput) -> Vec<Candidate> {
+    dialect
+        .keywords()
         .filter(|keyword| crate::fuzzy::find(keyword, &input.prefix).is_some())
         .map(|keyword| {
             Candidate::new(
@@ -532,7 +565,7 @@ fn infer_context_after_cursor(
 
     if first_after_cursor == "from"
         && (words_before_cursor.is_empty() || active_clause_context(words_before_cursor).is_none())
-        && !matches_sql_keyword_prefix(&request.input)
+        && !matches_sql_keyword_prefix(request.dialect, &request.input)
     {
         return Some(CompletionContext::Column);
     }
@@ -540,11 +573,12 @@ fn infer_context_after_cursor(
     None
 }
 
-fn matches_sql_keyword_prefix(input: &CompletionInput) -> bool {
+fn matches_sql_keyword_prefix(dialect: SqlDialect, input: &CompletionInput) -> bool {
+    let prefix = input.prefix.to_ascii_uppercase();
     !input.is_empty()
-        && SQL_KEYWORDS
-            .iter()
-            .any(|keyword| keyword.starts_with(&input.prefix.to_ascii_uppercase()))
+        && dialect
+            .keywords()
+            .any(|keyword| keyword.starts_with(&prefix))
 }
 
 fn significant_words(tokens: &[Token]) -> Vec<String> {
@@ -558,8 +592,15 @@ fn significant_words(tokens: &[Token]) -> Vec<String> {
 }
 
 fn significant_tokens(sql: &str) -> Vec<Token> {
-    let dialect = PostgreSqlDialect {};
-    let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize() else {
+    significant_tokens_for(SqlDialect::Postgres, sql)
+}
+
+fn significant_tokens_for(dialect: SqlDialect, sql: &str) -> Vec<Token> {
+    let dialect: &dyn Dialect = match dialect {
+        SqlDialect::Postgres => &PostgreSqlDialect {},
+        SqlDialect::Sqlite => &SQLiteDialect {},
+    };
+    let Ok(tokens) = Tokenizer::new(dialect, sql).tokenize() else {
         return Vec::new();
     };
 
@@ -926,60 +967,33 @@ fn clamp_to_char_boundary(line: &str, pos: usize) -> usize {
     pos
 }
 
-fn current_token_start(line: &str, pos: usize) -> usize {
-    let pos = clamp_to_char_boundary(line, pos);
-    let mut start = 0;
-    let mut in_double_quote = false;
-    let mut chars = line[..pos].char_indices().peekable();
-
-    while let Some((idx, ch)) = chars.next() {
-        if in_double_quote {
-            if ch == '"' {
-                if matches!(chars.peek(), Some((_, '"'))) {
-                    chars.next();
-                } else {
-                    in_double_quote = false;
-                }
-            }
-            continue;
-        }
-
-        match ch {
-            '"' => in_double_quote = true,
-            '.' => {}
-            ch if is_token_separator(ch) => start = idx + ch.len_utf8(),
-            _ => {}
-        }
+fn quote_delimiter(open: char, dialect: SqlDialect) -> Option<char> {
+    match (open, dialect) {
+        ('"', _) | ('\'' | '`', SqlDialect::Sqlite) => Some(open),
+        ('[', SqlDialect::Sqlite) => Some(']'),
+        _ => None,
     }
-
-    start
 }
 
-fn last_unquoted_dot(token: &str) -> Option<usize> {
-    let mut last_dot = None;
-    let mut in_double_quote = false;
-    let mut chars = token.char_indices().peekable();
+fn sqlite_comment_len(input: &str) -> Option<usize> {
+    if input.starts_with("--") {
+        return Some(input.find('\n').unwrap_or(input.len()));
+    }
+    input
+        .strip_prefix("/*")
+        .map(|body| body.find("*/").map_or(input.len(), |index| index + 4))
+}
 
-    while let Some((idx, ch)) = chars.next() {
-        if in_double_quote {
-            if ch == '"' {
-                if matches!(chars.peek(), Some((_, '"'))) {
-                    chars.next();
-                } else {
-                    in_double_quote = false;
-                }
-            }
-            continue;
+fn normalize_prefix(prefix: &str, dialect: SqlDialect) -> String {
+    if dialect == SqlDialect::Sqlite {
+        if let Some(name) = prefix.strip_prefix('[') {
+            return name.strip_suffix(']').unwrap_or(name).to_owned();
         }
-
-        match ch {
-            '"' => in_double_quote = true,
-            '.' => last_dot = Some(idx),
-            _ => {}
+        if let Some(name) = prefix.strip_prefix('`') {
+            return name.strip_suffix('`').unwrap_or(name).replace("``", "`");
         }
     }
-
-    last_dot
+    normalize_typed_identifier(prefix)
 }
 
 fn is_token_separator(ch: char) -> bool {
@@ -1092,6 +1106,38 @@ mod tests {
                 },
             ],
         )
+    }
+
+    #[test]
+    fn sqlite_completion_replaces_the_whole_bracketed_identifier() {
+        let line = "select * from [Sales Da]";
+        let completer =
+            SqlCompleter::with_dialect(shared_catalog(test_catalog()), SqlDialect::Sqlite);
+
+        let suggestions = completer.suggestions(line, line.len() - 1);
+
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].value, "\"Sales Data\".");
+        assert_eq!(
+            &line[suggestions[0].span.start..suggestions[0].span.end],
+            "[Sales Da]"
+        );
+    }
+
+    #[test]
+    fn sqlite_completion_resolves_backtick_quoted_qualifiers() {
+        let line = "select * from `Sales Data`.`Ord";
+        let completer =
+            SqlCompleter::with_dialect(shared_catalog(test_catalog()), SqlDialect::Sqlite);
+
+        let suggestions = completer.suggestions(line, line.len());
+
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].value, "\"Orders\"");
+        assert_eq!(
+            &line[suggestions[0].span.start..suggestions[0].span.end],
+            "`Ord"
+        );
     }
 
     #[test]

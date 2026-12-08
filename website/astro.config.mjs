@@ -11,7 +11,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: "DBCrab",
-      description: "Documentation for the DBCrab PostgreSQL client.",
+      description: "Documentation for DBCrab, a PostgreSQL and SQLite client.",
       logo: {
         src: "../docs/assets/logo.svg",
         alt: "DBCrab",

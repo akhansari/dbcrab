@@ -102,7 +102,7 @@ deploy-pages:
   stage: release
   image: node:lts-slim
   before_script:
-    - corepack enable pnpm
+    - npx get-pnpm
     - cd website
   script:
     - pnpm install --frozen-lockfile

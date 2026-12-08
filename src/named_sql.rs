@@ -1,3 +1,5 @@
+mod sqlite;
+
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -13,10 +15,11 @@ use sqlx::{AssertSqlSafe, Either, PgPool};
 
 use crate::{
     config::NamedSqlConfig,
+    connection::DatabasePool,
     errors::{AppError, AppResult},
     paths,
     render::ResultGrid,
-    sql,
+    sql::{self, SqlDialect},
 };
 
 const PROJECT_CONFIG_FILE: &str = "dbcrab.kdl";
@@ -24,6 +27,7 @@ const SHARED_SCOPE: &str = "shared";
 
 #[derive(Debug, Clone)]
 pub struct NamedSqlContext {
+    dialect: SqlDialect,
     name: Option<String>,
     context_source: ContextSource,
     local_root: PathBuf,
@@ -246,6 +250,7 @@ impl NamedSqlContext {
         }
 
         Ok(Self {
+            dialect: SqlDialect::Postgres,
             name,
             context_source,
             local_root,
@@ -254,6 +259,15 @@ impl NamedSqlContext {
             shared_root_source,
             project_config_path: project.map(|project| project.path),
         })
+    }
+
+    pub fn with_dialect(mut self, dialect: SqlDialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    pub fn dialect(&self) -> SqlDialect {
+        self.dialect
     }
 
     pub fn history_context(&self) -> Option<&str> {
@@ -324,7 +338,7 @@ impl NamedSqlContext {
             name: self.qualified_name(scope, logical_name),
             scope,
             path,
-            analysis: analyze_sql(&sql),
+            analysis: analyze_sql_for(self.dialect, &sql),
             sql,
         })
     }
@@ -350,7 +364,7 @@ impl NamedSqlContext {
             scope,
             path,
             sql: sql.to_owned(),
-            analysis: analyze_sql(sql),
+            analysis: analyze_sql_for(self.dialect, sql),
         })
     }
 
@@ -467,7 +481,7 @@ impl NamedSqlContext {
             .analysis
             .statements
             .iter()
-            .map(|statement| rewrite_statement(statement, &supplied))
+            .map(|statement| rewrite_statement(self.dialect, statement, &supplied))
             .collect::<AppResult<Vec<_>>>()?;
         Ok(PreparedNamedSql { statements })
     }
@@ -501,7 +515,7 @@ impl NamedSqlContext {
                         parameters: Vec::new(),
                         diagnostics: vec![format!("cannot read file: {err}")],
                     },
-                    |sql| analyze_sql(&sql),
+                    |sql| analyze_sql_for(self.dialect, &sql),
                 );
                 diagnostics.extend(analysis.diagnostics);
                 NamedSqlEntry {
@@ -569,6 +583,23 @@ fn missing_data_directory() -> AppError {
 }
 
 pub async fn execute_prepared(
+    pool: &DatabasePool,
+    prepared: &PreparedNamedSql,
+    read_only: bool,
+    statement_timeout: Option<&str>,
+    on_output: impl FnMut(NamedStatementOutput),
+) -> Result<NamedExecutionCompletion, NamedExecutionError> {
+    match pool {
+        DatabasePool::Postgres(pool) => {
+            execute_prepared_postgres(pool, prepared, read_only, statement_timeout, on_output).await
+        }
+        DatabasePool::Sqlite(pool) => {
+            sqlite::execute_prepared(pool, prepared, read_only, statement_timeout, on_output).await
+        }
+    }
+}
+
+async fn execute_prepared_postgres(
     pool: &PgPool,
     prepared: &PreparedNamedSql,
     read_only: bool,
@@ -706,33 +737,55 @@ pub fn parse_named_value(raw: &str, cooked: &str) -> AppResult<NamedValue> {
     })
 }
 
-pub fn analyze_sql(input: &str) -> SqlAnalysis {
-    let scan = scan_sql(input);
-    let mut diagnostics = scan.diagnostics;
-    let statements = scan
-        .statement_ranges
-        .iter()
-        .filter_map(|(start, end)| {
-            let statement = input[*start..*end].trim();
-            (!statement.is_empty() && sql::first_keyword(statement).is_some())
-                .then(|| statement.to_owned())
-        })
-        .collect::<Vec<_>>();
+#[cfg(test)]
+fn analyze_sql(input: &str) -> SqlAnalysis {
+    analyze_sql_for(SqlDialect::Postgres, input)
+}
+
+fn analyze_sql_for(dialect: SqlDialect, input: &str) -> SqlAnalysis {
+    let (statements, parameters, mut diagnostics) = match dialect {
+        SqlDialect::Postgres => {
+            let scan = scan_sql(input);
+            let statements = scan
+                .statement_ranges
+                .into_iter()
+                .filter_map(|(start, end)| {
+                    let statement = input[start..end].trim();
+                    sql::first_keyword(statement).map(|_| statement.to_owned())
+                })
+                .collect::<Vec<_>>();
+            (statements, scan.parameters, scan.diagnostics)
+        }
+        SqlDialect::Sqlite => {
+            let (mut statements, rest) = dialect.split_complete_statements(input);
+            if !rest.trim().is_empty() {
+                statements.push(rest);
+            }
+            let (parameters, diagnostics) = sqlite::scan_parameters(input);
+            (statements, parameters, diagnostics)
+        }
+    };
     if statements.is_empty() {
         diagnostics.push("named SQL contains no executable statements".to_owned());
     }
     for (index, statement) in statements.iter().enumerate() {
-        if is_transaction_boundary(statement) {
-            diagnostics.push(format!(
-                "statement {} contains transaction control; named SQL transactions are managed by DBCrab",
-                index + 1
-            ));
+        let managed_transaction_conflict = match dialect {
+            SqlDialect::Postgres => is_transaction_boundary(statement),
+            SqlDialect::Sqlite => sql::sqlite_transaction_conflict(statement),
+        };
+        if managed_transaction_conflict {
+            let message = match dialect {
+                SqlDialect::Postgres => {
+                    "contains transaction control; named SQL transactions are managed by DBCrab"
+                }
+                SqlDialect::Sqlite => "is not supported in a managed SQLite named SQL transaction",
+            };
+            diagnostics.push(format!("statement {} {message}", index + 1));
         }
     }
 
     let mut seen = HashSet::new();
-    let parameters = scan
-        .parameters
+    let parameters = parameters
         .into_iter()
         .filter_map(|parameter| {
             seen.insert(parameter.name.clone())
@@ -747,19 +800,26 @@ pub fn analyze_sql(input: &str) -> SqlAnalysis {
 }
 
 fn rewrite_statement(
+    dialect: SqlDialect,
     statement: &str,
     supplied: &HashMap<&str, &Option<String>>,
 ) -> AppResult<BoundStatement> {
-    let scan = scan_sql(statement);
-    if !scan.diagnostics.is_empty() {
-        return Err(AppError::message(scan.diagnostics.join("\n")));
+    let (parameters, diagnostics) = match dialect {
+        SqlDialect::Postgres => {
+            let scan = scan_sql(statement);
+            (scan.parameters, scan.diagnostics)
+        }
+        SqlDialect::Sqlite => sqlite::scan_parameters(statement),
+    };
+    if !diagnostics.is_empty() {
+        return Err(AppError::message(diagnostics.join("\n")));
     }
 
     let mut indexes = HashMap::<&str, usize>::new();
     let mut values = Vec::new();
     let mut rewritten = String::with_capacity(statement.len());
     let mut cursor = 0;
-    for parameter in &scan.parameters {
+    for parameter in &parameters {
         rewritten.push_str(&statement[cursor..parameter.start]);
         let index = if let Some(index) = indexes.get(parameter.name.as_str()) {
             *index
@@ -1455,6 +1515,7 @@ mod tests {
 
     fn test_context(root: &Path, name: Option<&str>) -> NamedSqlContext {
         NamedSqlContext {
+            dialect: SqlDialect::Postgres,
             name: name.map(str::to_owned),
             context_source: name.map_or(ContextSource::Default, |_| ContextSource::CommandLine),
             local_root: name.map_or_else(|| root.join("shared"), |name| root.join(name)),
@@ -2122,7 +2183,7 @@ mod tests {
         };
 
         // When
-        let result = execute_prepared(&pool, &prepared, true, Some("1s"), |_| {}).await;
+        let result = execute_prepared_postgres(&pool, &prepared, true, Some("1s"), |_| {}).await;
 
         // Then
         let failure = result.expect_err("mutating statement should be rejected");
@@ -2157,7 +2218,7 @@ mod tests {
         let mut outputs = Vec::new();
 
         // When
-        let result = execute_prepared(&pool, &prepared, false, Some("10s"), |output| {
+        let result = execute_prepared_postgres(&pool, &prepared, false, Some("10s"), |output| {
             outputs.push(output)
         })
         .await;
@@ -2193,7 +2254,7 @@ mod tests {
         };
 
         // When
-        let result = execute_prepared(&pool, &prepared, false, Some("10s"), |_| {}).await;
+        let result = execute_prepared_postgres(&pool, &prepared, false, Some("10s"), |_| {}).await;
 
         // Then
         let failure = result.expect_err("later failure should roll back");
@@ -2225,7 +2286,7 @@ mod tests {
         };
 
         // When
-        let completion = execute_prepared(&pool, &prepared, true, Some("10s"), |_| {})
+        let completion = execute_prepared_postgres(&pool, &prepared, true, Some("10s"), |_| {})
             .await
             .expect("read-only named SQL should complete");
 

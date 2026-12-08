@@ -1,19 +1,42 @@
 ---
 title: Connecting
-description: Supply PostgreSQL connection strings, handle passwords safely, and understand DBCrab's startup metadata loading.
+description: Open a PostgreSQL or SQLite database and understand DBCrab's startup metadata loading.
 ---
 
-DBCrab takes one PostgreSQL connection string as its positional argument:
+DBCrab takes one database URL or SQLite file path as its positional argument:
 
 ```text
 dbcrab [OPTIONS] <CONNECTION>
 ```
 
-The complete documented feature set requires PostgreSQL 12 or newer because
-catalog inspection and transfer metadata use server catalogs introduced in
-PostgreSQL 12.
+For PostgreSQL, the complete feature set requires version 12 or newer. SQLite
+is bundled; no separate SQLite installation is needed.
 
-## Connection-string examples
+## SQLite
+
+```sh
+dbcrab ./app.db                       # open an existing file
+dbcrab 'sqlite://app.db?mode=rwc'       # open or create the file
+dbcrab 'sqlite:///abs/path/app.db?mode=ro'
+dbcrab ':memory:'                      # lasts until you exit
+```
+
+SQLite supports the REPL and result viewer, non-interactive SQL, and named SQL
+with `:parameter` bindings. In command mode, use `tables`, `views`, `schemas`,
+`databases`, `functions`, `describe`, `source`, and `refresh`. For attached
+databases, qualify names as `schema.table`.
+
+Non-interactive modes open SQLite files read-only unless you pass
+`--allow-write`. Read-only SQL execution accepts `SELECT`, `VALUES`, and
+read-only `WITH` queries, plus their `EXPLAIN` forms and common introspection
+pragmas such as `PRAGMA table_info('users');`.
+SQLite's statement timeout interrupts long-running SQL execution; time spent
+waiting for a database lock is governed separately by SQLite's busy timeout.
+
+CSV transfer commands, in-grid editing, and PostgreSQL-specific metadata
+such as roles and privileges are not available on SQLite.
+
+## PostgreSQL connection examples
 
 ```sh
 # Local server with the default PostgreSQL port
@@ -37,7 +60,7 @@ password manager, or DBCrab's interactive password prompt.
 
 ```sh
 export DATABASE_URL='postgres://app@db.example.com/app?sslmode=require'
-dbcrab "$PG_URL"
+dbcrab "$DATABASE_URL"
 ```
 
 ## Password retry
@@ -61,8 +84,7 @@ loading all columns. Skipping them keeps startup bounded but limits broad column
 completion. Run `refresh` from command mode after schema changes or when you want
 to reload metadata.
 
-DBCrab uses one pooled PostgreSQL connection and a 10-second pool acquire
-timeout.
+DBCrab uses one pooled connection and a 10-second pool acquire timeout.
 
 ## Inspect the active connection
 
@@ -72,8 +94,10 @@ Press `:` at an empty SQL prompt, then run:
 : connection
 ```
 
-The result includes the database, user, host and port, server version, backend
-PID, SSL state, current schema, and search path without echoing the password.
+For SQLite, the result shows the engine version and database path. For
+PostgreSQL, it includes the database, user, host and port, server version,
+backend PID, SSL state, current schema, and search path without echoing the
+password.
 Use `session` for DBCrab context, history, and configuration paths.
 
 ## Diagnose a failure

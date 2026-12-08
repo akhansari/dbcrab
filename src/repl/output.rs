@@ -90,7 +90,7 @@ async fn render_meta_section(
     .await
 }
 
-fn grid_rows_display(grid: ResultGrid, display_mode: DisplayMode) -> RowsDisplay {
+pub(super) fn grid_rows_display(grid: ResultGrid, display_mode: DisplayMode) -> RowsDisplay {
     match display_mode {
         DisplayMode::Auto => grid_display(grid),
         DisplayMode::Inline => RowsDisplay::Inline(render_grid(&grid)),

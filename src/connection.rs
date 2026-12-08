@@ -1,3 +1,5 @@
+pub mod sqlite;
+
 use std::{
     io::{self, Write},
     time::Duration,
@@ -8,13 +10,80 @@ use crossterm::{
     terminal,
 };
 use sqlx::{
-    PgPool,
+    PgPool, SqlitePool,
     postgres::{PgConnectOptions, PgPoolOptions},
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 
-use crate::errors::{AppError, AppResult};
+use crate::{
+    errors::{AppError, AppResult},
+    sql::SqlDialect,
+};
 
-pub async fn connect(connection: &str) -> AppResult<PgPool> {
+pub enum DatabasePool {
+    Postgres(PgPool),
+    Sqlite(SqlitePool),
+}
+
+impl DatabasePool {
+    pub fn dialect(&self) -> SqlDialect {
+        match self {
+            Self::Postgres(_) => SqlDialect::Postgres,
+            Self::Sqlite(_) => SqlDialect::Sqlite,
+        }
+    }
+
+    pub fn postgres(&self) -> AppResult<&PgPool> {
+        match self {
+            Self::Postgres(pool) => Ok(pool),
+            Self::Sqlite(_) => Err(AppError::message(
+                "this command is only available on PostgreSQL connections",
+            )),
+        }
+    }
+}
+
+pub async fn connect(connection: &str, sqlite_read_only: bool) -> AppResult<DatabasePool> {
+    if dialect_for(connection) == SqlDialect::Sqlite {
+        let mut options = if connection.starts_with("sqlite:") || connection == ":memory:" {
+            connection.parse::<SqliteConnectOptions>()?
+        } else {
+            SqliteConnectOptions::new().filename(connection)
+        };
+        if sqlite_read_only {
+            options = options
+                .read_only(true)
+                .create_if_missing(false)
+                .pragma("query_only", "ON");
+        }
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            // Keep in-memory databases and connection-local state (ATTACH, TEMP) alive.
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(options)
+            .await?;
+        Ok(DatabasePool::Sqlite(pool))
+    } else {
+        connect_postgres(connection)
+            .await
+            .map(DatabasePool::Postgres)
+    }
+}
+
+pub fn dialect_for(connection: &str) -> SqlDialect {
+    if connection.starts_with("postgres:")
+        || connection.starts_with("postgresql:")
+        || (!connection.starts_with("sqlite:") && connection.contains("://"))
+    {
+        SqlDialect::Postgres
+    } else {
+        SqlDialect::Sqlite
+    }
+}
+
+async fn connect_postgres(connection: &str) -> AppResult<PgPool> {
     let options = connection.parse::<PgConnectOptions>()?;
 
     match connect_with(options.clone()).await {

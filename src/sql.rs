@@ -1,4 +1,73 @@
-pub const SQL_KEYWORDS: &[&str] = &[
+mod sqlite;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SqlDialect {
+    #[default]
+    Postgres,
+    Sqlite,
+}
+
+impl SqlDialect {
+    pub fn split_complete_statements(self, input: &str) -> (Vec<String>, String) {
+        match self {
+            Self::Postgres => split_complete_statements(input),
+            Self::Sqlite => sqlite::split_complete_statements(input),
+        }
+    }
+
+    pub fn keywords(self) -> impl Iterator<Item = &'static str> {
+        let extra = match self {
+            Self::Postgres => &[][..],
+            Self::Sqlite => SQLITE_KEYWORDS,
+        };
+        SQL_KEYWORDS
+            .iter()
+            .copied()
+            .filter(move |keyword| self == Self::Postgres || !postgres_only_keyword(keyword))
+            .chain(extra.iter().copied())
+    }
+
+    pub fn is_keyword(self, word: &str) -> bool {
+        match self {
+            Self::Postgres => is_sql_keyword(word),
+            Self::Sqlite => {
+                let uppercase = word.to_ascii_uppercase();
+                SQLITE_KEYWORDS.contains(&uppercase.as_str())
+                    || (!postgres_only_keyword(&uppercase) && is_common_keyword(&uppercase))
+            }
+        }
+    }
+}
+
+pub use sqlite::{
+    has_returning as sqlite_has_returning, is_read_only_statement as is_read_only_sqlite,
+    parameters as sqlite_parameters, statement_keyword as sqlite_statement_keyword,
+    transaction_conflict as sqlite_transaction_conflict,
+};
+
+const SQLITE_KEYWORDS: &[&str] = &[
+    "ATTACH",
+    "DATABASE",
+    "DETACH",
+    "GLOB",
+    "INDEXED",
+    "PRAGMA",
+    "RECURSIVE",
+    "REINDEX",
+    "REPLACE",
+    "STRICT",
+    "TRIGGER",
+    "VACUUM",
+];
+
+fn postgres_only_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "ARRAY" | "FETCH" | "GRANT" | "ILIKE" | "LATERAL" | "SHOW" | "TRUNCATE"
+    )
+}
+
+const SQL_KEYWORDS: &[&str] = &[
     "ABORT",
     "ALTER",
     "ANALYZE",
@@ -87,7 +156,10 @@ pub const SQL_KEYWORDS: &[&str] = &[
 ];
 
 pub fn is_sql_keyword(word: &str) -> bool {
-    let uppercase = word.to_ascii_uppercase();
+    is_common_keyword(&word.to_ascii_uppercase())
+}
+
+fn is_common_keyword(uppercase: &str) -> bool {
     SQL_KEYWORDS
         .binary_search_by(|candidate| candidate.as_bytes().cmp(uppercase.as_bytes()))
         .is_ok()

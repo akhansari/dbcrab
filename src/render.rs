@@ -6,7 +6,9 @@ use std::{
 };
 
 use crossterm::terminal;
-use sqlx::{AssertSqlSafe, Column, PgPool, Row, TypeInfo, postgres::PgRow};
+use sqlx::{
+    AssertSqlSafe, Column, PgPool, Row, TypeInfo, ValueRef, postgres::PgRow, sqlite::SqliteRow,
+};
 use tabled::{
     builder::Builder,
     settings::{
@@ -38,6 +40,15 @@ pub struct ResultGrid {
 pub enum CellValue {
     Null,
     Text(String),
+    Sqlite(String, SqliteValueKind),
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum SqliteValueKind {
+    Integer,
+    Real,
+    Text,
+    Blob,
 }
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
@@ -63,14 +74,14 @@ impl CellValue {
     pub fn display(&self) -> &str {
         match self {
             Self::Null => "(null)",
-            Self::Text(value) => value,
+            Self::Text(value) | Self::Sqlite(value, _) => value,
         }
     }
 
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Self::Null => None,
-            Self::Text(value) => Some(value),
+            Self::Text(value) | Self::Sqlite(value, _) => Some(value),
         }
     }
 }
@@ -142,6 +153,58 @@ impl ResultGrid {
             .collect::<Vec<_>>();
 
         Self::from_cells(column_names, column_types, column_origins, rows)
+    }
+
+    pub fn from_sqlite_rows(rows: &[SqliteRow]) -> Result<Self, sqlx::Error> {
+        let Some(first) = rows.first() else {
+            return Ok(Self::new(Vec::new(), Vec::new(), Vec::new()));
+        };
+        let columns = first.columns();
+        let names = columns
+            .iter()
+            .map(|column| column.name().to_owned())
+            .collect();
+        let cells = rows
+            .iter()
+            .map(|row| {
+                (0..columns.len())
+                    .map(|index| sqlite_cell_value(row, index))
+                    .collect()
+            })
+            .collect::<Result<Vec<Vec<_>>, _>>()?;
+        let types = columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let declared = column.type_info();
+                if !declared.is_null() {
+                    return declared.name().to_owned();
+                }
+                let mut kinds = cells.iter().filter_map(|row| match &row[index] {
+                    CellValue::Sqlite(_, kind) => Some(kind),
+                    _ => None,
+                });
+                let Some(first) = kinds.next() else {
+                    return "NULL".to_owned();
+                };
+                if kinds.any(|kind| kind != first) {
+                    return "MIXED".to_owned();
+                }
+                match first {
+                    SqliteValueKind::Integer => "INTEGER",
+                    SqliteValueKind::Real => "REAL",
+                    SqliteValueKind::Text => "TEXT",
+                    SqliteValueKind::Blob => "BLOB",
+                }
+                .to_owned()
+            })
+            .collect();
+        Ok(Self::from_cells(
+            names,
+            types,
+            vec![None; columns.len()],
+            cells,
+        ))
     }
 
     pub fn from_records(
@@ -629,6 +692,36 @@ fn render_cell(row: &PgRow, index: usize, type_name: &str) -> String {
     render_cell_value(row, index, type_name)
         .display()
         .to_owned()
+}
+
+fn sqlite_cell_value(row: &SqliteRow, index: usize) -> Result<CellValue, sqlx::Error> {
+    let value = row.try_get_raw(index)?;
+    Ok(if value.is_null() {
+        CellValue::Null
+    } else {
+        // SQLite storage classes vary per value, regardless of the declared
+        // column type or the type shown in the result header.
+        match value.type_info().name() {
+            "INTEGER" => CellValue::Sqlite(
+                row.try_get::<i64, _>(index)?.to_string(),
+                SqliteValueKind::Integer,
+            ),
+            "REAL" => CellValue::Sqlite(
+                row.try_get::<f64, _>(index)?.to_string(),
+                SqliteValueKind::Real,
+            ),
+            "BLOB" => CellValue::Sqlite(
+                format_bytes(row.try_get::<&[u8], _>(index)?),
+                SqliteValueKind::Blob,
+            ),
+            _ => {
+                let bytes = row.try_get_unchecked::<&[u8], _>(index)?;
+                let text =
+                    std::str::from_utf8(bytes).map_or_else(|_| format_bytes(bytes), str::to_owned);
+                CellValue::Sqlite(text, SqliteValueKind::Text)
+            }
+        }
+    })
 }
 
 pub(crate) fn render_cell_value(row: &PgRow, index: usize, type_name: &str) -> CellValue {

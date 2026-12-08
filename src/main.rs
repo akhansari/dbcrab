@@ -58,6 +58,7 @@ async fn run() -> AppResult<i32> {
     };
     let mode = args.mode;
     let interactive = matches!(mode, cli::RunMode::Interactive);
+    let dialect = connection::dialect_for(&args.connection);
     let needs_runtime_config = match &mode {
         cli::RunMode::Interactive => true,
         cli::RunMode::Command { command, .. } => meta::command_uses_runtime_config(command),
@@ -68,12 +69,19 @@ async fn run() -> AppResult<i32> {
     } else {
         let config = config::load(args.config)?;
         let named_sql =
-            named_sql::NamedSqlContext::load(args.context.as_deref(), &config.settings.named_sql)?;
+            named_sql::NamedSqlContext::load(args.context.as_deref(), &config.settings.named_sql)?
+                .with_dialect(dialect);
         Some((config, named_sql))
     };
 
     print_status(interactive, "Connecting...");
-    let pool = connection::connect(&args.connection).await?;
+    let sqlite_read_only = match &mode {
+        cli::RunMode::Execute { options, .. } | cli::RunMode::Command { options, .. } => {
+            options.read_only
+        }
+        cli::RunMode::Interactive => false,
+    };
+    let pool = connection::connect(&args.connection, sqlite_read_only).await?;
 
     match mode {
         cli::RunMode::Interactive => {
@@ -157,7 +165,7 @@ async fn run() -> AppResult<i32> {
 }
 
 async fn print_agent_error_with_lazy_catalog(
-    pool: &sqlx::PgPool,
+    pool: &connection::DatabasePool,
     err: &AppError,
     statement: Option<&str>,
     format: agent::AgentFormat,
@@ -167,7 +175,7 @@ async fn print_agent_error_with_lazy_catalog(
             catalog::Catalog::load_unattended(pool).await.ok()
         }
         AppError::Sqlx(_) => None,
-        AppError::Io(_) | AppError::Message(_) => None,
+        _ => None,
     };
     print!(
         "{}",

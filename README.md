@@ -1,6 +1,6 @@
 # DBCrab
 
-DBCrab is a modern REPL-first PostgreSQL client.
+DBCrab is a modern REPL-first client for PostgreSQL and SQLite.
 
 [Documentation](https://akhansari.gitlab.io/dbcrab/) | [crates.io](https://crates.io/crates/dbcrab) | [Releases](https://gitlab.com/akhansari/dbcrab/-/releases)
 
@@ -42,14 +42,21 @@ curl -fsSL https://gitlab.com/akhansari/dbcrab/-/raw/main/install.sh | sh
 
 ## Start
 
-Pass a PostgreSQL connection string:
+Pass a PostgreSQL URL, a SQLite file path, or a SQLite URL:
 
 ```sh
 dbcrab postgres://user@localhost/database
+dbcrab ./app.db
+dbcrab 'sqlite://app.db?mode=rwc'  # open or create a database
+dbcrab ':memory:'                  # temporary in-memory database
 ```
 
 Type SQL at the `>` prompt and end each statement with a semicolon.\
 Press `:` on an empty prompt to enter DBCrab command mode.
+
+SQLite supports SQL execution, schema completion and inspection, named SQL,
+and the result viewer. CSV transfer commands and in-grid editing are
+PostgreSQL-only.
 
 Read the [Quickstart](https://akhansari.gitlab.io/dbcrab/quickstart/)
 or browse the [full documentation](https://akhansari.gitlab.io/dbcrab/).

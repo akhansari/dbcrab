@@ -269,8 +269,7 @@ impl GridViewState {
             .get(&(row, column))
             .or_else(|| grid.cell_value(row, column))
         {
-            Some(CellValue::Text(value)) => Some(value),
-            Some(CellValue::Null) => Some(""),
+            Some(value) => Some(value.as_text().unwrap_or_default()),
             None => None,
         }
     }

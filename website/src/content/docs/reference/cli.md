@@ -1,6 +1,6 @@
 ---
 title: CLI Reference
-description: DBCrab 0.6 command-line syntax, modes, options, defaults, and safety rules.
+description: DBCrab command-line syntax, modes, options, defaults, and safety rules.
 ---
 
 This page defines DBCrab's exact command-line behavior. For the coding-agent
@@ -8,7 +8,7 @@ workflow, see [Use DBCrab with coding agents](../../guides/agentic-process/).
 
 ## Synopsis
 
-Run DBCrab with a PostgreSQL connection:
+Run DBCrab with a PostgreSQL or SQLite connection:
 
 ```text
 dbcrab [OPTIONS] <CONNECTION>
@@ -24,10 +24,11 @@ dbcrab --help
 dbcrab --version
 ```
 
-`CONNECTION` is a PostgreSQL connection string, for example
-`postgres://user@localhost/database`. It is required for interactive,
-`--execute`, and `--command` modes. The three standalone print options, help,
-and version do not require it.
+`CONNECTION` is a PostgreSQL URL such as `postgres://user@localhost/database`,
+a SQLite file path such as `./app.db`, or a SQLite URL such as
+`sqlite://app.db?mode=rwc`. It is required for interactive, `--execute`, and
+`--command` modes. The three standalone print options, help, and version do not
+require it. See [Connecting](../../connecting/) for details.
 
 ## Options
 
@@ -42,7 +43,7 @@ and version do not require it.
 | `-: <COMMAND>`, `--command <COMMAND>` | DBCrab command text | none | Run exactly one meta-command non-interactively. Conflicts with `--execute`. Do not prefix the value with `:`. |
 | `--format <FORMAT>` | `compact` or `column-json` | `compact` | Select non-interactive output encoding. Ignored in the interactive REPL. |
 | `--max-rows <ROWS>` | unsigned integer | `1000` | Limit rows emitted for each non-interactive result grid. DBCrab still fetches and counts the full result. `0` resolves back to the default of `1000`. |
-| `--statement-timeout <TIMEOUT>` | PostgreSQL timeout value | `10s` | Set transaction-local PostgreSQL `statement_timeout` for `--execute` and non-interactive named-SQL runs. PostgreSQL validates the value. |
+| `--statement-timeout <TIMEOUT>` | duration, e.g. `250ms` or `10s` | `10s` | Apply a timeout to `--execute` and each statement in non-interactive named SQL. Set `0` to disable it. |
 | `--allow-write` | none | off | Permit database mutations, non-interactive imports, and non-interactive named-SQL save/delete operations. |
 | `-h`, `--help` | none | off | Print CLI help and exit. |
 | `-V`, `--version` | none | off | Print the DBCrab version and exit. |
@@ -56,7 +57,7 @@ not connect or load configuration.
 | Mode | Selection | Configuration | Output and transaction behavior |
 | --- | --- | --- | --- |
 | Interactive REPL | no `-e` or `-:` | User config, project config, context, named SQL, and history are loaded. | SQL results use interactive display modes. Statements run normally and are not subject to the CLI statement timeout. |
-| Execute | `-e <SQL>` | User/project configuration and context are not loaded. | Exactly one statement. Read-only by default; a successful read-only transaction is rolled back, while `--allow-write` permits and commits mutation. |
+| Execute | `-e <SQL>` | User/project configuration and context are not loaded. | Exactly one statement. Read-only by default; `--allow-write` permits mutations. |
 | Command | `-: <COMMAND>` | Runtime config is loaded only when the first command word is `session`, `run`, or `named`. | One DBCrab command. Output uses `--format` and `--max-rows`. Named runs use `--statement-timeout`. |
 
 Consequently, `--config` and `--context` have no effect with `--execute` or
@@ -65,10 +66,11 @@ REPL and to non-interactive `session`, `run`, and `named` commands.
 
 ## Non-interactive safety
 
-Without `--allow-write`, `--execute` accepts statements whose first SQL keyword
-is `SELECT`, `WITH`, `SHOW`, `VALUES`, `TABLE`, or `EXPLAIN`. DBCrab also sets
-the PostgreSQL transaction to read-only and rolls it back after successful
-execution.
+Without `--allow-write`, PostgreSQL `--execute` accepts statements starting
+with `SELECT`, `WITH`, `SHOW`, `VALUES`, `TABLE`, or `EXPLAIN` and runs them in
+a read-only transaction. On SQLite, DBCrab opens files read-only and accepts
+`SELECT`, `VALUES`, and read-only `WITH` queries, plus their `EXPLAIN` forms and
+common introspection pragmas.
 
 `--allow-write` has these effects:
 
@@ -76,10 +78,10 @@ execution.
 - `-: run ...` and `-: named run ...` may run mutating named SQL and commit it.
 - `-: import table ...`, `-: named save ...`, and `-: named delete ...` are
   permitted.
-- Export remains available without the flag because it reads the database and
-  writes a requested local output file.
+- PostgreSQL export remains available without the flag because it reads the
+  database and writes a requested local output file.
 
-The option does not bypass PostgreSQL permissions or DBCrab validation.
+The option does not bypass database permissions or DBCrab validation.
 
 ## Examples
 

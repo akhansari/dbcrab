@@ -2,13 +2,13 @@
 name = "dbcrab"
 version = "0.7.0"
 edition = "2024"
-description = "Modern REPL-first PostgreSQL client."
+description = "Modern REPL-first PostgreSQL and SQLite client."
 license = "AGPL-3.0-or-later"
 repository = "https://gitlab.com/akhansari/dbcrab"
 homepage = "https://akhansari.gitlab.io/dbcrab/"
 readme = "README.md"
 categories = ["database", "command-line-utilities"]
-keywords = ["database-management", "postgres", "repl", "tui"]
+keywords = ["database-management", "postgres", "repl", "sqlite", "tui"]
 authors = ["Amin Khansari"]
 exclude = ["/dist/**"]
 
@@ -29,6 +29,7 @@ sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
     "postgres",
+    "sqlite-bundled",
     "chrono",
     "uuid",
     "json",

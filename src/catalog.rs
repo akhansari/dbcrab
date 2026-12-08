@@ -3,9 +3,9 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Row, SqlitePool};
 
-use crate::errors::AppResult;
+use crate::{connection::DatabasePool, errors::AppResult};
 
 pub const METADATA_CONFIRM_RELATION_THRESHOLD: i64 = 1_000;
 
@@ -34,23 +34,32 @@ pub struct ColumnInfo {
 }
 
 impl Catalog {
-    pub async fn load(pool: &PgPool) -> AppResult<Self> {
-        let relation_count = relation_count(pool).await?;
-        let should_load_columns = if should_confirm_metadata(relation_count) {
-            confirm_metadata_load(relation_count)?
-        } else {
-            true
+    pub async fn load(pool: &DatabasePool) -> AppResult<Self> {
+        Self::load_for_session(pool, true).await
+    }
+
+    pub async fn load_unattended(pool: &DatabasePool) -> AppResult<Self> {
+        Self::load_for_session(pool, false).await
+    }
+
+    async fn load_for_session(pool: &DatabasePool, interactive: bool) -> AppResult<Self> {
+        let count = match pool {
+            DatabasePool::Postgres(pool) => relation_count(pool).await?,
+            DatabasePool::Sqlite(pool) => {
+                sqlx::query_scalar::<_, i64>(SQLITE_RELATION_COUNT)
+                    .fetch_one(pool)
+                    .await?
+            }
         };
-
-        Self::load_with_columns(pool, should_load_columns).await
+        let should_load_columns =
+            !should_confirm_metadata(count) || (interactive && confirm_metadata_load(count)?);
+        match pool {
+            DatabasePool::Postgres(pool) => Self::load_postgres(pool, should_load_columns).await,
+            DatabasePool::Sqlite(pool) => Self::load_sqlite(pool, should_load_columns).await,
+        }
     }
 
-    pub async fn load_unattended(pool: &PgPool) -> AppResult<Self> {
-        let relation_count = relation_count(pool).await?;
-        Self::load_with_columns(pool, !should_confirm_metadata(relation_count)).await
-    }
-
-    async fn load_with_columns(pool: &PgPool, should_load_columns: bool) -> AppResult<Self> {
+    async fn load_postgres(pool: &PgPool, should_load_columns: bool) -> AppResult<Self> {
         let schemas = load_schemas(pool).await?;
         let tables = load_tables(pool).await?;
         let columns = if should_load_columns {
@@ -59,6 +68,46 @@ impl Catalog {
             Vec::new()
         };
 
+        Ok(Self {
+            schemas,
+            tables,
+            columns,
+        })
+    }
+
+    async fn load_sqlite(pool: &SqlitePool, should_load_columns: bool) -> AppResult<Self> {
+        let schemas = sqlx::query_scalar("select name from pragma_database_list order by seq")
+            .fetch_all(pool)
+            .await?;
+        let tables = sqlx::query(SQLITE_TABLES)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(|row| {
+                Ok(TableInfo {
+                    schema: row.try_get("schema")?,
+                    name: row.try_get("name")?,
+                    kind: row.try_get("kind")?,
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()?;
+        let columns = if should_load_columns {
+            sqlx::query(SQLITE_COLUMNS)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|row| {
+                    Ok(ColumnInfo {
+                        schema: row.try_get("schema")?,
+                        table: row.try_get("relation")?,
+                        name: row.try_get("name")?,
+                        data_type: row.try_get("data_type")?,
+                    })
+                })
+                .collect::<Result<_, sqlx::Error>>()?
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             schemas,
             tables,
@@ -181,6 +230,28 @@ fn unquote_partial_identifier(identifier: &str) -> String {
 fn identifier_eq(left: &str, right: &str) -> bool {
     left == right || left.eq_ignore_ascii_case(right)
 }
+
+const SQLITE_RELATION_COUNT: &str = "
+    select count(*) from pragma_table_list
+    where type <> 'shadow' and name not glob 'sqlite_*'
+";
+
+const SQLITE_TABLES: &str = "
+    select schema, name, case type when 'view' then 'v' else 'r' end as kind
+    from pragma_table_list
+    where type <> 'shadow' and name not glob 'sqlite_*'
+    order by schema, name
+";
+
+// pragma_table_list reports zero columns when SQLite cannot resolve a view.
+// Asking table_xinfo about that view would abort the whole catalog query.
+const SQLITE_COLUMNS: &str = "
+    select t.schema, t.name as relation, c.name, c.type as data_type
+    from pragma_table_list as t
+    cross join pragma_table_xinfo(t.name, t.schema) as c
+    where t.ncol > 0 and t.type <> 'shadow' and t.name not glob 'sqlite_*' and c.hidden <> 1
+    order by t.schema, t.name, c.cid
+";
 
 async fn relation_count(pool: &PgPool) -> Result<i64, sqlx::Error> {
     let row = sqlx::query(
@@ -345,6 +416,53 @@ fn levenshtein(left: &str, right: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{completion::SqlCompleter, connection::connect, sql::SqlDialect};
+
+    #[tokio::test]
+    async fn sqlite_catalog_keeps_usable_metadata_alongside_an_invalid_view() -> AppResult<()> {
+        let database = connect(":memory:", false).await?;
+        let DatabasePool::Sqlite(pool) = &database else {
+            return Err(crate::errors::AppError::message("expected SQLite"));
+        };
+        sqlx::raw_sql(
+            "create table items(id integer); create view stale as select * from missing;",
+        )
+        .execute(pool)
+        .await?;
+
+        let catalog = Catalog::load(&database).await?;
+
+        assert!(catalog.find_table(Some("main"), "stale").is_some());
+        assert_eq!(
+            catalog.columns_for_table(Some("main"), "items")[0].name,
+            "id"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_catalog_offers_generated_columns_from_attached_databases() -> AppResult<()> {
+        let database = connect(":memory:", false).await?;
+        let DatabasePool::Sqlite(pool) = &database else {
+            return Err(crate::errors::AppError::message(
+                "expected a SQLite connection",
+            ));
+        };
+        sqlx::raw_sql(
+            "attach ':memory:' as extra; \
+             create table extra.items(label text, generated_label text as (upper(label)));",
+        )
+        .execute(pool)
+        .await?;
+        let catalog = Catalog::load_unattended(&database).await?;
+        let completer = SqlCompleter::with_dialect(shared_catalog(catalog), SqlDialect::Sqlite);
+        let sql = "select i.gen from extra.[items] i";
+
+        let suggestions = completer.suggestion_values(sql, "select i.gen".len());
+
+        assert_eq!(suggestions, ["generated_label"]);
+        Ok(())
+    }
 
     #[test]
     fn should_confirm_metadata_above_threshold() {

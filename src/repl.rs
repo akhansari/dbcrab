@@ -20,7 +20,6 @@ use reedline::{
     ColumnarMenu, CursorConfig, FileBackedHistory, InputMode, ListMenu, MenuBuilder, Reedline,
     ReedlineMenu, Signal,
 };
-use sqlx::PgPool;
 
 use crate::{
     catalog::SharedCatalog,
@@ -28,13 +27,14 @@ use crate::{
     config::{
         ConfigEditMode, ConfigSource, HISTORY_MENU, KeyRemaps, KeybindingsConfig, TuiKeybindings,
     },
+    connection::DatabasePool,
     errors::{AppError, AppResult},
     highlight::SqlHighlighter,
     meta::{self, CommandCompleter, CommandHighlighter, CommandOutcome, CommandValidator},
     named_sql::{NamedSqlContext, NamedStatementResult, PreparedNamedSql, execute_prepared},
     prompt::{CommandPrompt, DbPrompt},
     render::{DisplayMode, DisplayModeState, render_grid},
-    sql::split_complete_statements,
+    sql::SqlDialect,
     validator::SqlValidator,
 };
 
@@ -58,7 +58,7 @@ struct CommandContext<'a> {
 }
 
 pub async fn run(
-    pool: PgPool,
+    pool: DatabasePool,
     catalog: SharedCatalog,
     edit_mode: ConfigEditMode,
     keybindings: KeybindingsConfig,
@@ -74,6 +74,7 @@ pub async fn run(
         display_mode.clone(),
         command_mode_ready.clone(),
         named_sql.history_context(),
+        pool.dialect(),
     );
     let prompt = DbPrompt::new(display_mode.clone());
     let mut command_editor =
@@ -88,7 +89,7 @@ pub async fn run(
                     eprintln!("warning: failed to persist history: {err}");
                 }
 
-                let (statements, rest) = split_complete_statements(&input);
+                let (statements, rest) = pool.dialect().split_complete_statements(&input);
                 debug_assert!(rest.trim().is_empty(), "validator submitted incomplete SQL");
 
                 for statement in statements {
@@ -141,6 +142,7 @@ fn build_sql_editor(
     display_mode: DisplayModeState,
     command_mode_ready: Arc<AtomicBool>,
     history_context: Option<&str>,
+    dialect: SqlDialect,
 ) -> Reedline {
     let completion_menu = Box::new(
         ColumnarMenu::default()
@@ -163,7 +165,7 @@ fn build_sql_editor(
 
     common_editor_settings(
         sql_editor
-            .with_completer(Box::new(SqlCompleter::new(catalog)))
+            .with_completer(Box::new(SqlCompleter::with_dialect(catalog, dialect)))
             .with_menu(ReedlineMenu::EngineCompleter(completion_menu))
             .with_menu(ReedlineMenu::HistoryMenu(Box::new(
                 ListMenu::default()
@@ -171,8 +173,8 @@ fn build_sql_editor(
                     .with_only_buffer_difference(false),
             )))
             .with_edit_mode(sql_edit_mode)
-            .with_highlighter(Box::new(SqlHighlighter))
-            .with_validator(Box::new(SqlValidator))
+            .with_highlighter(Box::new(SqlHighlighter(dialect)))
+            .with_validator(Box::new(SqlValidator(dialect)))
             .with_history_exclusion_prefix(Some(HISTORY_EXCLUSION_PREFIX.to_owned())),
     )
 }
@@ -224,7 +226,7 @@ fn common_editor_settings(editor: Reedline) -> Reedline {
 async fn run_command_mode(
     editor: &mut Reedline,
     prompt: &CommandPrompt,
-    pool: &PgPool,
+    pool: &DatabasePool,
     catalog: &SharedCatalog,
     context: CommandContext<'_>,
     tui_keybindings: &TuiKeybindings,
@@ -274,7 +276,7 @@ async fn run_command_mode(
     }
 }
 
-async fn run_named_sql(pool: &PgPool, catalog: &SharedCatalog, prepared: &PreparedNamedSql) {
+async fn run_named_sql(pool: &DatabasePool, catalog: &SharedCatalog, prepared: &PreparedNamedSql) {
     let result = execute_prepared(pool, prepared, false, None, |output| match output.result {
         NamedStatementResult::Rows(grid) => println!("{}", render_grid(&grid)),
         NamedStatementResult::RowsAffected(rows_affected) => println!(

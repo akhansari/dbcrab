@@ -14,6 +14,7 @@ pub type AppResult<T> = Result<T, AppError>;
 pub enum AppError {
     Io(io::Error),
     Sqlx(sqlx::Error),
+    SqliteTimeout(sqlx::Error),
     Message(String),
 }
 
@@ -38,6 +39,10 @@ impl AppError {
     pub fn message(message: impl Into<String>) -> Self {
         Self::Message(message.into())
     }
+
+    pub fn sqlite_timeout(error: sqlx::Error) -> Self {
+        Self::SqliteTimeout(error)
+    }
 }
 
 impl fmt::Display for AppError {
@@ -45,12 +50,21 @@ impl fmt::Display for AppError {
         match self {
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Sqlx(err) => f.write_str(&format_sql_error(err, None, None)),
+            Self::SqliteTimeout(err) => write!(f, "SQLite statement timed out: {err}"),
             Self::Message(message) => f.write_str(message),
         }
     }
 }
 
-impl Error for AppError {}
+impl Error for AppError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Sqlx(err) | Self::SqliteTimeout(err) => Some(err),
+            Self::Message(_) => None,
+        }
+    }
+}
 
 impl From<io::Error> for AppError {
     fn from(err: io::Error) -> Self {

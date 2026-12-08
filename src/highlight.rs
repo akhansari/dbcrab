@@ -1,13 +1,13 @@
 use nu_ansi_term::{Color, Style};
 use reedline::{AbbrExpandContext, Highlighter, StyledText};
 
-use crate::sql::is_sql_keyword;
+use crate::sql::SqlDialect;
 
-pub struct SqlHighlighter;
+pub struct SqlHighlighter(pub SqlDialect);
 
 impl Highlighter for SqlHighlighter {
     fn highlight(&self, line: &str, _cursor: usize) -> StyledText {
-        highlight_sql(line)
+        highlight_sql(line, self.0)
     }
 
     fn should_expand_abbr(&self, line: &str, cursor: usize, _context: AbbrExpandContext) -> bool {
@@ -15,7 +15,7 @@ impl Highlighter for SqlHighlighter {
     }
 }
 
-fn highlight_sql(line: &str) -> StyledText {
+fn highlight_sql(line: &str, dialect: SqlDialect) -> StyledText {
     let mut styled = StyledText::new();
     let mut cursor = 0;
     let mut chars = line.char_indices().peekable();
@@ -32,7 +32,13 @@ fn highlight_sql(line: &str) -> StyledText {
                 cursor = end;
             }
             '"' => {
-                let end = consume_double_quote(line, idx, &mut chars);
+                let end = consume_identifier(line, idx, '"', true, &mut chars);
+                push(&mut styled, Style::new().fg(Color::Cyan), &line[idx..end]);
+                cursor = end;
+            }
+            '[' | '`' if dialect == SqlDialect::Sqlite => {
+                let (close, doubled) = if ch == '[' { (']', false) } else { ('`', true) };
+                let end = consume_identifier(line, idx, close, doubled, &mut chars);
                 push(&mut styled, Style::new().fg(Color::Cyan), &line[idx..end]);
                 cursor = end;
             }
@@ -50,17 +56,22 @@ fn highlight_sql(line: &str) -> StyledText {
                 push(&mut styled, Style::new().fg(Color::Green), &line[idx..end]);
                 cursor = end;
             }
-            '$' if dollar_quote_tag(line, idx).is_some() => {
-                let tag = dollar_quote_tag(line, idx).expect("tag was checked");
-                let end = consume_dollar_quote(line, idx, &tag);
-                push(&mut styled, Style::new().fg(Color::Yellow), &line[idx..end]);
+            '$' if dialect == SqlDialect::Postgres => {
+                let (end, style) =
+                    dollar_quote_tag(line, idx).map_or((idx + 1, Style::new()), |tag| {
+                        (
+                            consume_dollar_quote(line, idx, &tag),
+                            Style::new().fg(Color::Yellow),
+                        )
+                    });
+                push(&mut styled, style, &line[idx..end]);
                 skip_until(&mut chars, end);
                 cursor = end;
             }
             ch if ch.is_ascii_alphabetic() || ch == '_' => {
                 let end = consume_word(line, idx, ch, &mut chars);
                 let word = &line[idx..end];
-                let style = if is_sql_keyword(word) {
+                let style = if dialect.is_keyword(word) {
                     Style::new().bold().fg(Color::Purple)
                 } else {
                     Style::new()
@@ -139,14 +150,16 @@ fn consume_single_quote(
     line.len().max(start + 1)
 }
 
-fn consume_double_quote(
+fn consume_identifier(
     line: &str,
     start: usize,
+    close: char,
+    doubled: bool,
     chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
 ) -> usize {
     while let Some((idx, ch)) = chars.next() {
-        if ch == '"' {
-            if peek_char(chars) == Some('"') {
+        if ch == close {
+            if doubled && peek_char(chars) == Some(close) {
                 chars.next();
             } else {
                 return idx + ch.len_utf8();
@@ -247,6 +260,8 @@ fn peek_char(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> Opti
 mod tests {
     use super::*;
 
+    const HIGHLIGHTER: SqlHighlighter = SqlHighlighter(SqlDialect::Postgres);
+
     fn assert_highlighting(styled: &StyledText, expected: &[(Style, &str)]) {
         let actual: Vec<_> = styled
             .buffer
@@ -267,7 +282,7 @@ mod tests {
         let sql = "-- a comment\nselect 1;";
 
         // When
-        let styled = SqlHighlighter.highlight(sql, sql.len());
+        let styled = HIGHLIGHTER.highlight(sql, sql.len());
 
         // Then
         assert_highlighting(
@@ -289,7 +304,7 @@ mod tests {
         let sql = "select 1; -- a comment\nselect 2;";
 
         // When
-        let styled = SqlHighlighter.highlight(sql, sql.len());
+        let styled = HIGHLIGHTER.highlight(sql, sql.len());
 
         // Then
         assert_highlighting(
@@ -315,7 +330,7 @@ mod tests {
         let sql = "-- first\n-- second\nselect 1;";
 
         // When
-        let styled = SqlHighlighter.highlight(sql, sql.len());
+        let styled = HIGHLIGHTER.highlight(sql, sql.len());
 
         // Then
         assert_highlighting(
@@ -339,7 +354,7 @@ mod tests {
         let sql = "-- select 'unfinished";
 
         // When
-        let styled = SqlHighlighter.highlight(sql, sql.len());
+        let styled = HIGHLIGHTER.highlight(sql, sql.len());
 
         // Then
         assert_highlighting(
@@ -354,7 +369,7 @@ mod tests {
         let sql = "-- café 🦀\r\nselect 1;";
 
         // When
-        let styled = SqlHighlighter.highlight(sql, sql.len());
+        let styled = HIGHLIGHTER.highlight(sql, sql.len());
 
         // Then
         assert_highlighting(
@@ -376,7 +391,7 @@ mod tests {
         let sql = "select '-- a comment\nstill a string';";
 
         // When
-        let styled = SqlHighlighter.highlight(sql, sql.len());
+        let styled = HIGHLIGHTER.highlight(sql, sql.len());
 
         // Then
         assert_highlighting(
@@ -399,7 +414,7 @@ mod tests {
         let sql = "select \"-- a comment\nstill an identifier\";";
 
         // When
-        let styled = SqlHighlighter.highlight(sql, sql.len());
+        let styled = HIGHLIGHTER.highlight(sql, sql.len());
 
         // Then
         assert_highlighting(
@@ -422,7 +437,7 @@ mod tests {
         let sql = "select $tag$-- a comment\nstill a string$tag$;";
 
         // When
-        let styled = SqlHighlighter.highlight(sql, sql.len());
+        let styled = HIGHLIGHTER.highlight(sql, sql.len());
 
         // Then
         assert_highlighting(
