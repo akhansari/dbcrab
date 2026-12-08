@@ -102,7 +102,7 @@ deploy-pages:
   stage: release
   image: node:lts-slim
   before_script:
-    - npx get-pnpm
+    - npm install --global pnpm
     - cd website
   script:
     - pnpm install --frozen-lockfile
