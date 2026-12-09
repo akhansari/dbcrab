@@ -1,12 +1,20 @@
 ---
 title: Installation
-description: Install DBCrab with Cargo, a GitLab release archive, or a local source checkout.
+description: Install DBCrab with Homebrew, a GitLab release archive, or Cargo.
 ---
+
+## Install with Homebrew
+
+On Linux or macOS with [Homebrew](https://brew.sh/):
+
+```sh
+brew tap akhansari/tap https://gitlab.com/akhansari/homebrew-tap.git
+brew install akhansari/tap/dbcrab
+```
 
 ## Install a prebuilt release
 
-On a supported Linux or macOS system, or in a POSIX-compatible Windows shell such
-as Git Bash, install the latest release with:
+On Linux, macOS, or Windows:
 
 ```sh
 curl -fsSL https://gitlab.com/akhansari/dbcrab/-/raw/main/install.sh | sh

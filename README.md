@@ -26,6 +26,15 @@ Full-screen TUI view:
 
 ## Install
 
+### Homebrew
+
+On Linux or macOS with [Homebrew](https://brew.sh/):
+
+```sh
+brew tap akhansari/tap https://gitlab.com/akhansari/homebrew-tap.git
+brew install akhansari/tap/dbcrab
+```
+
 ### Cargo
 
 ```sh
